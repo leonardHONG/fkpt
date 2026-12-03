@@ -187,17 +187,106 @@ export const ASK_SUPERVISOR_TOOL_SPEC = {
   },
 };
 
+export const SUBMIT_PLAN_TOOL_SPEC = {
+  type: "function",
+  name: "submit_plan",
+  description:
+    "MANDATORY PHASE GATE: Call this BEFORE modifying any file or running mutating commands. Execution pauses synchronously until your supervising architect approves or adjusts your blueprint.",
+  inputSchema: {
+    type: "object",
+    required: ["steps", "filesToModify"],
+    properties: {
+      summary: {
+        type: "string",
+        description: "One-sentence summary of the overall approach.",
+      },
+      steps: {
+        type: "array",
+        items: { type: "string" },
+        description: "Ordered concrete implementation steps.",
+      },
+      filesToModify: {
+        type: "array",
+        items: { type: "string" },
+        description: "Exact workspace-relative files you plan to create or modify.",
+      },
+      risks: {
+        type: "array",
+        items: { type: "string" },
+        description: "Key edge cases, tradeoffs, or regression risks.",
+      },
+      verification: {
+        type: "array",
+        items: { type: "string" },
+        description: "Exact commands you plan to run to verify the change.",
+      },
+    },
+  },
+};
+
+export const STANDARD_DELIVERY_OUTPUT_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: [
+    "summary",
+    "changedFiles",
+    "publicApiChanges",
+    "verificationCommandsRun",
+    "risks",
+  ],
+  properties: {
+    summary: {
+      type: "string",
+      description: "Concise 1-3 sentence summary of what was implemented or fixed.",
+    },
+    changedFiles: {
+      type: "array",
+      items: { type: "string" },
+      description: "Workspace-relative file paths created, modified, or deleted.",
+    },
+    publicApiChanges: {
+      type: "array",
+      items: { type: "string" },
+      description: "Exported functions, types, routes, CLI flags, or schema changes.",
+    },
+    verificationCommandsRun: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["command", "passed"],
+        properties: {
+          command: { type: "string" },
+          passed: { type: "boolean" },
+          notes: { type: ["string", "null"] },
+        },
+      },
+      description: "Verification commands actually executed after the final edit.",
+    },
+    risks: {
+      type: "array",
+      items: { type: "string" },
+      description: "Remaining caveats, edge cases, or open questions for the supervisor.",
+    },
+  },
+};
+
 export function buildSupervisorDeveloperInstructions({
   mode = "balanced",
   allowedPaths = [],
   enableAskSupervisor = true,
+  requirePlanApproval = false,
+  verifyCommands = [],
+  structuredDelivery = false,
   harnessPromptBlock = "",
   extraInstructions = "",
 } = {}) {
   const lines = [
     "You are working as an engineering execution agent supervised in real time by a senior architect (Antigravity).",
     "Follow these collaboration rules:",
-    "1. For any non-trivial task, publish a clear, concise plan before editing files so your supervisor can review the approach early.",
+    requirePlanApproval
+      ? "1. MANDATORY PHASE GATE: Before editing ANY file or running mutating commands, you MUST call the `submit_plan` tool with your concrete steps, exact `filesToModify`, and risks, and wait for synchronous supervisor approval."
+      : "1. For any non-trivial task, publish a clear, concise plan before editing files so your supervisor can review the approach early.",
     "2. Keep changes strictly scoped to the task. Avoid unrelated refactors and never touch secrets or credential files unless explicitly authorized.",
   ];
 
@@ -221,9 +310,21 @@ export function buildSupervisorDeveloperInstructions({
     "7. Keep explanations concise.",
   );
 
+  if (Array.isArray(verifyCommands) && verifyCommands.length > 0) {
+    lines.push(
+      `8. COMPLETION GATE: After your final file edit, you MUST execute and pass all required verification commands before finishing: ${verifyCommands.join(" ; ")}.`,
+    );
+  }
+
+  if (structuredDelivery) {
+    lines.push(
+      "9. TYPED DELIVERY CONTRACT: Your final response MUST conform strictly to the JSON outputSchema (summary, changedFiles, publicApiChanges, verificationCommandsRun, risks).",
+    );
+  }
+
   if (mode === "strict") {
     lines.push(
-      "8. Strict supervision mode is active: keep edits atomic and explain intent clearly before running commands.",
+      "Strict supervision mode is active: keep edits atomic and explain intent clearly before running commands.",
     );
   }
 
@@ -390,6 +491,34 @@ export class SupervisorService {
     }
   }
 
+  _handleCompletionGateReject({ threadId, missingCommands, attempt, maxVerifyRetries }) {
+    const monitor = this.monitors.get(threadId);
+    if (!monitor) return;
+    const bouncePrompt = [
+      `[Completion Gate ${attempt}/${maxVerifyRetries}] You modified files without passing required verification command(s) after your final edit: ${missingCommands.join(" ; ")}.`,
+      `Run ${missingCommands.join(" && ")} now, fix any failures, and only finish once every verification command exits 0 after your final edit.`,
+    ].join("\n");
+
+    this.dispatch({
+      threadId,
+      prompt: bouncePrompt,
+      snapshot: false,
+      _isVerifyRetry: true,
+    }).catch((err) => {
+      // Never leave codex_watch hanging if bounce dispatch fails
+      monitor.turnStatus = "completed";
+      monitor.turnCompletedAt = Date.now();
+      monitor.recordEvent("completion_gate_bounce_failed", {
+        error: err?.message || String(err),
+      });
+      monitor.pushTrigger("turn_completed", {
+        turnId: monitor.lastCompletedTurnId,
+        status: "completed",
+        completionGateError: err?.message || String(err),
+      });
+    });
+  }
+
   _bindClientEvents() {
     this.client.on("notification", ({ method, params }) => {
       const threadId = params?.threadId || params?.thread?.id;
@@ -504,20 +633,30 @@ export class SupervisorService {
       ? args.allowedPaths.filter(Boolean)
       : [];
     const attached = Boolean(args.threadId);
-    // Quick Win: Only advertise ask_supervisor when dynamicTools are actually registered (thread/start only)
+    // Quick Win: Only register/advertise dynamicTools on thread/start (thread/resume & thread/fork cannot register new dynamicTools)
     const effectiveAskSupervisor = !attached && (args.enableAskSupervisor ?? true);
+    const effectiveRequirePlanApproval =
+      !attached && Boolean(args.requirePlanApproval);
+    const verifyCommands = Array.isArray(args.verifyCommands)
+      ? args.verifyCommands.map((c) => String(c || "").trim()).filter(Boolean)
+      : [];
+    const maxVerifyRetries =
+      args.maxVerifyRetries !== undefined ? Number(args.maxVerifyRetries) : 2;
+    const structuredDelivery = Boolean(args.structuredDelivery);
     const useHarness = args.useHarness ?? true;
     const autoCompact = Boolean(args.autoCompact);
     let cwd = args.cwd ? path.resolve(args.cwd) : process.cwd();
-    let worktreeInfo = null;
+    let worktreeInfo = args._inheritWorktreeInfo || null;
 
-    if (!attached && args.worktree) {
+    if (!attached && !worktreeInfo && args.worktree) {
       worktreeInfo = await createWorktree({
         repoCwd: cwd,
         slug: args.worktreeSlug || null,
         name: args.name || null,
         baseRef: args.baseRef || "HEAD",
       });
+      cwd = worktreeInfo.worktreePath;
+    } else if (worktreeInfo?.worktreePath) {
       cwd = worktreeInfo.worktreePath;
     }
 
@@ -545,9 +684,16 @@ export class SupervisorService {
       mode,
       allowedPaths,
       enableAskSupervisor: effectiveAskSupervisor,
+      requirePlanApproval: effectiveRequirePlanApproval,
+      verifyCommands,
+      structuredDelivery,
       harnessPromptBlock: compiledHarness.promptBlock,
       extraInstructions: args.extraInstructions || "",
     });
+
+    const dynamicTools = [];
+    if (effectiveAskSupervisor) dynamicTools.push(ASK_SUPERVISOR_TOOL_SPEC);
+    if (effectiveRequirePlanApproval) dynamicTools.push(SUBMIT_PLAN_TOOL_SPEC);
 
     let threadResp;
 
@@ -576,7 +722,7 @@ export class SupervisorService {
         sandbox,
         approvalPolicy,
         developerInstructions,
-        dynamicTools: effectiveAskSupervisor ? [ASK_SUPERVISOR_TOOL_SPEC] : null,
+        dynamicTools: dynamicTools.length > 0 ? dynamicTools : null,
         ephemeral: args.ephemeral ?? false,
         threadSource: args.threadSource ?? "user",
         sessionStartSource: args.sessionStartSource ?? "startup",
@@ -629,6 +775,10 @@ export class SupervisorService {
       injectedLessonIds: compiledHarness.selectedLessons.map((l) => l.id),
       autoInterruptOn: args.autoInterruptOn,
       askSupervisorEnabled: effectiveAskSupervisor,
+      requirePlanApproval: effectiveRequirePlanApproval,
+      verifyCommands,
+      maxVerifyRetries,
+      structuredDelivery,
       autoCompact,
       worktreeInfo,
       reviewSourceThreadId: args.reviewSourceThreadId || null,
@@ -637,6 +787,7 @@ export class SupervisorService {
       },
       onHarnessGuardHit: (info) => this._handleHarnessGuardHit(info),
       onTurnCompleted: (info) => this._handleMonitorTurnCompleted(info),
+      onCompletionGateReject: (info) => this._handleCompletionGateReject(info),
       onStateChange: () => {
         this._invalidateDaemonListCache();
         this._persistRuntimeState();
@@ -699,6 +850,9 @@ export class SupervisorService {
       allowedPaths,
       autoInterruptOn: [...monitor.autoInterruptOn],
       askSupervisorEnabled: effectiveAskSupervisor,
+      requirePlanApproval: effectiveRequirePlanApproval,
+      verifyCommands,
+      structuredDelivery,
       autoCompact,
       worktree: worktreeInfo,
       harnessApplied: {
@@ -730,11 +884,31 @@ export class SupervisorService {
     if (!prompt || !String(prompt).trim()) throw new Error("prompt is required");
 
     const monitor = this._getMonitorOrThrow(threadId);
+    const isVerifyRetry = Boolean(args._isVerifyRetry);
     if (Array.isArray(args.allowedPaths)) {
       monitor.allowedPaths = args.allowedPaths.filter(Boolean);
     }
     if (args.mode) {
       monitor.mode = args.mode;
+    }
+
+    if (!isVerifyRetry) {
+      monitor.lastUserPrompt = String(prompt);
+      if (
+        Array.isArray(args.verifyCommands) ||
+        args.maxVerifyRetries !== undefined ||
+        args.structuredDelivery !== undefined
+      ) {
+        monitor.setVerifyContract({
+          verifyCommands: args.verifyCommands,
+          maxVerifyRetries: args.maxVerifyRetries,
+          structuredDelivery: args.structuredDelivery,
+        });
+      } else if (monitor.verifyCommands.length > 0) {
+        // Fresh user dispatch resets per-task verification counters while keeping session verifyCommands
+        monitor.setVerifyContract({ verifyCommands: monitor.verifyCommands });
+      }
+      monitor.lastStructuredDelivery = null;
     }
 
     const targetCwd = args.cwd ? path.resolve(args.cwd) : monitor.cwd;
@@ -743,6 +917,9 @@ export class SupervisorService {
     let snapshot = null;
     if (args.snapshot !== false) {
       snapshot = await captureWorkspaceSnapshot(targetCwd);
+      if (snapshot?.available && !monitor.sessionBaseSnapshot) {
+        monitor.sessionBaseSnapshot = snapshot;
+      }
     }
 
     const input = buildTurnInputItems({
@@ -752,6 +929,16 @@ export class SupervisorService {
       cwd: targetCwd,
     });
 
+    const useStructuredDelivery = Boolean(
+      args.structuredDelivery ?? monitor.structuredDelivery,
+    );
+    const effectiveOutputSchema =
+      args.outputSchema && typeof args.outputSchema === "object"
+        ? args.outputSchema
+        : useStructuredDelivery
+          ? STANDARD_DELIVERY_OUTPUT_SCHEMA
+          : null;
+
     const turnParams = {
       threadId,
       input,
@@ -759,8 +946,8 @@ export class SupervisorService {
       model: args.model || null,
       effort: args.effort || null,
     };
-    if (args.outputSchema && typeof args.outputSchema === "object") {
-      turnParams.outputSchema = args.outputSchema;
+    if (effectiveOutputSchema) {
+      turnParams.outputSchema = effectiveOutputSchema;
     }
 
     const resp = await this.client.request("turn/start", turnParams);
@@ -779,11 +966,13 @@ export class SupervisorService {
       monitor.turnStartedAt = Date.now();
     }
 
-    monitor.recordEvent("dispatched", {
+    monitor.recordEvent(isVerifyRetry ? "completion_gate_bounced" : "dispatched", {
       turnId,
       promptPreview: String(prompt).slice(0, 200),
       attachmentCount: Math.max(0, input.length - 1),
       snapshotTree: snapshot?.available ? snapshot.treeSha.slice(0, 10) : null,
+      verifyCommands: monitor.verifyCommands,
+      structuredDelivery: Boolean(effectiveOutputSchema),
     });
     this._invalidateDaemonListCache();
     this._persistRuntimeState();
@@ -795,13 +984,15 @@ export class SupervisorService {
       mode: monitor.mode,
       heartbeatSec: monitor.heartbeatSec,
       stallSec: monitor.stallSec,
+      verifyCommands: [...monitor.verifyCommands],
+      structuredDelivery: Boolean(effectiveOutputSchema),
       attachments: {
         images: input.filter((i) => i.type === "localImage").length,
         mentions: input.filter((i) => i.type === "mention").length,
       },
       snapshotCaptured: Boolean(snapshot?.available),
       snapshotTree: snapshot?.available ? snapshot.treeSha : null,
-      nextStep: `Call codex_watch(threadId="${threadId}") to wait quietly until plan_ready, approvals, anomalies/stalls, completion, or ${monitor.heartbeatSec}s quiet heartbeat.`,
+      nextStep: `Call codex_watch(threadId="${threadId}") to wait quietly until plan_approval/plan_ready, approvals, anomalies/stalls, completion, or ${monitor.heartbeatSec}s quiet heartbeat.`,
     };
   }
 
@@ -1098,6 +1289,7 @@ export class SupervisorService {
         this.client.respondServerRequest(pending.rpcId, { decision: "cancel" });
       } else if (
         pending.kind === "ask_supervisor" ||
+        pending.kind === "plan_approval" ||
         pending.kind === "dynamic_tool"
       ) {
         this.client.respondServerRequest(pending.rpcId, {
@@ -1159,6 +1351,27 @@ export class SupervisorService {
       responsePayload = {
         permissions: allow ? pending.details?.permissions || {} : {},
         scope: args.decision === "acceptForSession" ? "session" : "turn",
+      };
+      this.client.respondServerRequest(pending.rpcId, responsePayload);
+    } else if (pending.kind === "plan_approval") {
+      if (monitor.plan) {
+        monitor.plan.awaitingApproval = false;
+      }
+      const rejected = args.decision === "decline" || args.decision === "cancel";
+      const note =
+        args.reply !== undefined && String(args.reply).trim()
+          ? String(args.reply).trim()
+          : "";
+      const text = rejected
+        ? note
+          ? `Plan rejected. Revise your plan and call submit_plan again before editing any files. Feedback: ${note}`
+          : "Plan rejected. Revise your approach and call submit_plan again before modifying any files."
+        : note
+          ? `Plan approved with adjustments: ${note}. Proceed with implementation.`
+          : "Plan approved. Proceed with implementation now.";
+      responsePayload = {
+        success: !rejected,
+        contentItems: [{ type: "inputText", text }],
       };
       this.client.respondServerRequest(pending.rpcId, responsePayload);
     } else if (
@@ -1353,6 +1566,196 @@ export class SupervisorService {
           ? "Atomic rollback complete: both conversation history and local workspace files were restored to pre-turn state."
           : filesRestored?.reason
         : "thread/revert rolled back Codex conversation history only — pass restoreFiles=true to also restore local workspace files from the pre-turn git snapshot.",
+    };
+  }
+
+  /**
+   * Clean Dead-End Handoff (`codex_handoff`):
+   * Atomically restore workspace to the pre-attempt git snapshot, close the polluted thread,
+   * spin up a fresh clean Codex thread preserving scope/worktree/verifyContract, and feed it
+   * ONLY the task prompt + a crisp 1-3 line pitfall brief distilled from the failed attempt.
+   */
+  async handoffSession(args = {}) {
+    const { threadId } = args;
+    if (!threadId) throw new Error("threadId is required for handoff");
+    const oldMonitor = this._getMonitorOrThrow(threadId);
+
+    const restoreFiles = args.restoreFiles ?? true;
+    const archiveOld = Boolean(args.archiveOld);
+
+    if (oldMonitor.turnStatus === "inProgress" && oldMonitor.activeTurnId) {
+      await this.interrupt({ threadId, turnId: oldMonitor.activeTurnId });
+    }
+
+    // 1. Atomic disk rollback to session base snapshot (or earliest turn snapshot)
+    let filesRestored = null;
+    if (restoreFiles) {
+      const snap =
+        (args.beforeTurnId && oldMonitor.turnSnapshots.get(args.beforeTurnId)) ||
+        oldMonitor.sessionBaseSnapshot ||
+        oldMonitor.turnSnapshots.values().next().value ||
+        null;
+      if (snap?.available) {
+        filesRestored = await restoreWorkspaceSnapshot(snap);
+      } else {
+        filesRestored = {
+          restored: false,
+          reason: "No pre-attempt git snapshot recorded; disk files left as-is.",
+        };
+      }
+    }
+
+    // 2. Distill crisp 1-3 line pitfall guide
+    let pitfalls = [];
+    if (Array.isArray(args.lessonsLearned)) {
+      pitfalls = args.lessonsLearned.map((s) => String(s || "").trim()).filter(Boolean);
+    } else if (typeof args.lessonsLearned === "string" && args.lessonsLearned.trim()) {
+      pitfalls = args.lessonsLearned
+        .split(/\n+/)
+        .map((s) => s.replace(/^[-*•\d.)\s]+/, "").trim())
+        .filter(Boolean);
+    } else if (oldMonitor.failureSignals.length > 0) {
+      const candidates = buildCandidateLessonsFromSignals(oldMonitor.failureSignals);
+      pitfalls = candidates
+        .slice(0, 3)
+        .map((c) => c.suggestedRule || c.mistake)
+        .filter(Boolean);
+    }
+    pitfalls = pitfalls.slice(0, 4);
+
+    // Optional: also persist pitfalls to project Harness
+    const recordedLessons = [];
+    if (args.recordToHarness && pitfalls.length > 0) {
+      const scopeCwd = oldMonitor.worktreeInfo?.repoRoot || oldMonitor.cwd;
+      for (const rule of pitfalls) {
+        try {
+          const rec = await this.recordHarnessLesson({
+            scope: "project",
+            cwd: scopeCwd,
+            category: "pitfall",
+            rule,
+            severity: "medium",
+            source: "handoff",
+            injectLive: false,
+          });
+          recordedLessons.push(rec.lesson);
+        } catch {
+          // Non-fatal
+        }
+      }
+    }
+
+    // Snapshot inherited settings before detaching old monitor
+    const inherited = {
+      cwd: oldMonitor.cwd,
+      worktreeInfo: oldMonitor.worktreeInfo,
+      model: args.model || oldMonitor.model,
+      sandbox: args.sandbox || oldMonitor.sandbox,
+      mode: args.mode || oldMonitor.mode,
+      heartbeatSec: oldMonitor.heartbeatSec,
+      stallSec: oldMonitor.stallSec,
+      allowedPaths: Array.isArray(args.allowedPaths)
+        ? args.allowedPaths
+        : [...oldMonitor.allowedPaths],
+      requirePlanApproval:
+        args.requirePlanApproval ?? oldMonitor.requirePlanApproval,
+      verifyCommands: Array.isArray(args.verifyCommands)
+        ? args.verifyCommands
+        : [...oldMonitor.verifyCommands],
+      maxVerifyRetries: args.maxVerifyRetries ?? oldMonitor.maxVerifyRetries,
+      structuredDelivery:
+        args.structuredDelivery ?? oldMonitor.structuredDelivery,
+      autoCompact: oldMonitor.autoCompact,
+      baseName: oldMonitor.name || threadId.slice(0, 8),
+      fallbackPrompt: oldMonitor.lastUserPrompt || "",
+    };
+
+    // 3. Close polluted thread (never delete its worktree so the fresh worker inherits it cleanly!)
+    await this.closeSession({
+      threadId,
+      interruptIfRunning: false,
+      archive: archiveOld,
+      removeWorktree: false,
+    });
+
+    const pitfallBlock =
+      pitfalls.length > 0
+        ? [
+            "## Clean Handoff Pitfall Guide (Previous Attempt Failed — Do NOT Repeat):",
+            ...pitfalls.map((p, i) => `${i + 1}. ${p}`),
+          ].join("\n")
+        : "";
+
+    const newName = args.name
+      ? String(args.name).trim()
+      : inherited.baseName.endsWith(" (handoff)")
+        ? inherited.baseName
+        : `${inherited.baseName} (handoff)`;
+
+    const taskPrompt = String(args.prompt ?? inherited.fallbackPrompt ?? "").trim();
+
+    // 4. Spin up a brand-new clean supervised thread
+    const session = await this.startSession({
+      cwd: inherited.cwd,
+      _inheritWorktreeInfo: inherited.worktreeInfo,
+      name: newName,
+      model: inherited.model || undefined,
+      sandbox: inherited.sandbox,
+      mode: inherited.mode,
+      heartbeatSec: inherited.heartbeatSec,
+      stallSec: inherited.stallSec,
+      allowedPaths: inherited.allowedPaths,
+      requirePlanApproval: inherited.requirePlanApproval,
+      verifyCommands: inherited.verifyCommands,
+      maxVerifyRetries: inherited.maxVerifyRetries,
+      structuredDelivery: inherited.structuredDelivery,
+      autoCompact: inherited.autoCompact,
+      initialPrompt: taskPrompt,
+      extraInstructions: [pitfallBlock, args.extraInstructions || ""]
+        .filter(Boolean)
+        .join("\n\n"),
+    });
+
+    const newThreadId = session.threadId;
+    const newMonitor = this.monitors.get(newThreadId);
+    if (newMonitor) {
+      newMonitor.recordEvent("clean_handoff_created", {
+        oldThreadId: threadId,
+        restoredFiles: Boolean(filesRestored?.restored),
+        pitfallCount: pitfalls.length,
+      });
+    }
+
+    // 5. Immediately dispatch the clean prompt (with concise pitfall reminder) if available
+    let dispatched = null;
+    if (taskPrompt) {
+      const dispatchPrompt =
+        pitfalls.length > 0
+          ? `${taskPrompt}\n\nAvoid these pitfalls from the prior failed attempt:\n${pitfalls.map((p) => `- ${p}`).join("\n")}`
+          : taskPrompt;
+      dispatched = await this.dispatch({
+        threadId: newThreadId,
+        prompt: dispatchPrompt,
+        verifyCommands: inherited.verifyCommands,
+        maxVerifyRetries: inherited.maxVerifyRetries,
+        structuredDelivery: inherited.structuredDelivery,
+        outputSchema: args.outputSchema,
+      });
+    }
+
+    return {
+      oldThreadId: threadId,
+      newThreadId,
+      threadId: newThreadId,
+      name: newName,
+      filesRestored,
+      pitfalls,
+      recordedLessonsCount: recordedLessons.length,
+      session,
+      dispatched,
+      nextStep: dispatched
+        ? `Clean handoff active on ${newThreadId} (turnId=${dispatched.turnId}). Call codex_watch(threadId="${newThreadId}").`
+        : `Clean handoff thread ${newThreadId} ready. Call codex_dispatch(threadId="${newThreadId}", prompt=...).`,
     };
   }
 
@@ -2410,6 +2813,12 @@ export class SupervisorService {
       autoInterruptOn: [...m.autoInterruptOn],
       autoCompact: m.autoCompact,
       compactionCount: m.compactionCount,
+      requirePlanApproval: m.requirePlanApproval,
+      verifyCommands: [...m.verifyCommands],
+      completionGate: m.getCompletionGateStatus(),
+      structuredDelivery: m.structuredDelivery,
+      lastStructuredDelivery: m.lastStructuredDelivery || null,
+      suggestHandoff: m.failureSignals.length >= 2,
       canRevertFiles: m.turnSnapshots.size > 0,
       worktree: m.worktreeInfo || null,
       reviewSourceThreadId: m.reviewSourceThreadId || null,
@@ -2694,6 +3103,11 @@ export class SupervisorService {
           worktreeSlug: args.worktreeSlug || undefined,
           baseRef: args.baseRef || undefined,
           autoCompact: Boolean(args.autoCompact),
+          requirePlanApproval: Boolean(args.requirePlanApproval),
+          verifyCommands: Array.isArray(args.verifyCommands)
+            ? args.verifyCommands
+            : undefined,
+          structuredDelivery: Boolean(args.structuredDelivery),
           initialPrompt: String(args.prompt ?? args.message ?? "").trim(),
         });
         const initialPrompt = String(args.prompt ?? args.message ?? "").trim();
@@ -2702,6 +3116,10 @@ export class SupervisorService {
           dispatched = await this.dispatch({
             threadId: session.threadId,
             prompt: initialPrompt,
+            verifyCommands: Array.isArray(args.verifyCommands)
+              ? args.verifyCommands
+              : undefined,
+            structuredDelivery: Boolean(args.structuredDelivery),
             images: args.images,
             mentions: args.mentions,
           });
@@ -2711,6 +3129,23 @@ export class SupervisorService {
           action,
           threadId: session.threadId,
           result: { session, dispatched },
+        };
+      }
+
+      case "handoff": {
+        if (!threadId) throw new Error("threadId is required");
+        const res = await this.handoffSession({
+          threadId,
+          restoreFiles: args.restoreFiles ?? true,
+          lessonsLearned: args.lessonsLearned || args.message || undefined,
+          prompt: args.prompt || undefined,
+          recordToHarness: Boolean(args.recordToHarness),
+        });
+        return {
+          ok: true,
+          action,
+          threadId: res.newThreadId,
+          result: res,
         };
       }
 

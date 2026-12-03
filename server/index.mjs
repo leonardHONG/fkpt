@@ -192,6 +192,29 @@ export const TOOL_DEFINITIONS = [
             "If true, automatically run `thread/compact/start` at turn boundaries when context usage reaches >= 85% (default: false; manual compact always available).",
           default: false,
         },
+        requirePlanApproval: {
+          type: "boolean",
+          description:
+            "Opt-in synchronous Phase Gate (new sessions only, default: false): registers the `submit_plan` dynamic tool so Codex freezes at 0 file edits until you approve its blueprint via `codex_respond`.",
+          default: false,
+        },
+        verifyCommands: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Optional Completion Gate verification commands (e.g. ['npm test']). If Codex finishes without passing all commands AFTER its final file edit, the server silently bounces it back (up to maxVerifyRetries=2) without waking you.",
+        },
+        maxVerifyRetries: {
+          type: "integer",
+          description: "Max silent Completion Gate auto-bounces before waking supervisor (0-3, default: 2).",
+          default: 2,
+        },
+        structuredDelivery: {
+          type: "boolean",
+          description:
+            "If true, automatically enforces the built-in typed delivery JSON outputSchema ({ summary, changedFiles, publicApiChanges, verificationCommandsRun, risks }) on dispatches.",
+          default: false,
+        },
         initialPrompt: {
           type: "string",
           description:
@@ -245,7 +268,24 @@ export const TOOL_DEFINITIONS = [
         },
         outputSchema: {
           type: "object",
-          description: "Optional JSON Schema enforced on Codex's final response for this turn.",
+          description: "Optional custom JSON Schema enforced on Codex's final response for this turn.",
+        },
+        structuredDelivery: {
+          type: "boolean",
+          description:
+            "If true (and no custom outputSchema is passed), enforces the built-in typed delivery schema ({ summary, changedFiles, publicApiChanges, verificationCommandsRun, risks }).",
+          default: false,
+        },
+        verifyCommands: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Completion Gate commands (e.g. ['npm test']) that MUST exit 0 AFTER the final file edit before turn_completed wakes you (auto-bounces up to maxVerifyRetries=2 silently).",
+        },
+        maxVerifyRetries: {
+          type: "integer",
+          description: "Max silent Completion Gate auto-bounces (0-3, default: 2).",
+          default: 2,
         },
         snapshot: {
           type: "boolean",
@@ -298,6 +338,7 @@ export const TOOL_DEFINITIONS = [
           items: {
             type: "string",
             enum: [
+              "plan_approval",
               "plan_ready",
               "approval_required",
               "ask_supervisor",
@@ -445,6 +486,52 @@ export const TOOL_DEFINITIONS = [
           description: "If true, fork the thread into a new supervised thread instead of mutating history in place.",
           default: false,
         },
+      },
+    },
+  },
+  {
+    name: "codex_handoff",
+    description:
+      "Clean dead-end handoff: atomically rolls back workspace files to the pre-attempt git snapshot (`restoreFiles: true`), closes the polluted Codex thread, spins up a fresh clean thread inheriting scope/worktree/verifyCommands/structuredDelivery, and feeds it ONLY the task prompt plus a terse 1-3 line pitfall guide.",
+    inputSchema: {
+      type: "object",
+      required: ["threadId"],
+      properties: {
+        threadId: {
+          type: "string",
+          description: "Stuck/polluted supervised Codex thread ID to hand off from.",
+        },
+        prompt: {
+          type: "string",
+          description: "Optional refined task prompt for the fresh worker (defaults to the original prompt).",
+        },
+        lessonsLearned: {
+          oneOf: [
+            { type: "string" },
+            { type: "array", items: { type: "string" } },
+          ],
+          description:
+            "1-3 concise pitfall bullet points to avoid on the clean retry (auto-distilled from failureSignals if omitted).",
+        },
+        restoreFiles: {
+          type: "boolean",
+          description: "Atomically restore workspace files to the pre-attempt git snapshot before starting the clean worker (default: true).",
+          default: true,
+        },
+        recordToHarness: {
+          type: "boolean",
+          description: "Also save `lessonsLearned` into the project Failure Harness (default: false).",
+          default: false,
+        },
+        archiveOld: {
+          type: "boolean",
+          description: "Archive the polluted thread on the daemon after closing (default: false).",
+          default: false,
+        },
+        requirePlanApproval: { type: "boolean" },
+        verifyCommands: { type: "array", items: { type: "string" } },
+        structuredDelivery: { type: "boolean" },
+        name: { type: "string" },
       },
     },
   },
@@ -840,6 +927,7 @@ export const TOOL_DEFINITIONS = [
             "interrupt",
             "steer",
             "revert",
+            "handoff",
             "compact",
             "review",
             "review_reject",
@@ -855,6 +943,11 @@ export const TOOL_DEFINITIONS = [
         turnId: { type: "string" },
         beforeTurnId: { type: "string" },
         restoreFiles: { type: "boolean" },
+        requirePlanApproval: { type: "boolean" },
+        verifyCommands: { type: "array", items: { type: "string" } },
+        structuredDelivery: { type: "boolean" },
+        lessonsLearned: { type: "string" },
+        recordToHarness: { type: "boolean" },
         reanchor: { type: "boolean" },
         worktree: { type: "boolean" },
         worktreeSlug: { type: "string" },
@@ -917,6 +1010,8 @@ export async function dispatchToolCall(service, name, args) {
       return service.respond(args);
     case "codex_revert":
       return service.revert(args);
+    case "codex_handoff":
+      return service.handoffSession(args);
     case "codex_compact":
       return service.compactSession(args);
     case "codex_review":

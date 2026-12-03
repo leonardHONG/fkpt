@@ -56,18 +56,19 @@ Every time Codex hits a loop, violates scope, gets an approval declined, or need
    - **Soft Harness (Prompt Injection)**: Top-ranked rules within a strict token/char budget are automatically injected into Codex's `developerInstructions`.
    - **Hard Harness (Runtime Watchdog Guard)**: Optional `guard: { blockCommandRegex, forbidPaths }` rules are compiled directly into Watchdog — physically intercepting Codex before it repeats a forbidden command or touches a forbidden path (and hot-applied to already running sessions!).
 
-## MCP Tools (16 model tools + 2 app-only UI endpoints)
+## MCP Tools (17 model tools + 2 app-only UI endpoints)
 
 | Tool | Purpose |
 | :--- | :--- |
 | `codex_status` | Check `codex app-server` daemon connectivity, supervised sessions, defaults, and optionally daemon threads |
-| `codex_session_start` | Create a new supervised thread (auto-loading contextually routed Harness 2.0 + `ask_supervisor`, optional `worktree: true` git sandbox & `autoCompact`) or attach to an existing `threadId` |
-| `codex_dispatch` | Send a task prompt with optional `images` (`localImage`), `mentions` (`mention`), and `outputSchema`; automatically records a zero-intrusion pre-turn git tree snapshot |
+| `codex_session_start` | Create a new supervised thread (Harness 2.0 contextual routing, optional `worktree: true`, `requirePlanApproval: true` synchronous `submit_plan` Phase Gate, `verifyCommands` Completion Gate, `structuredDelivery: true`, `autoCompact`) or attach to an existing `threadId` |
+| `codex_dispatch` | Send a task prompt with optional `images` (`localImage`), `mentions` (`mention`), `verifyCommands` (Completion Gate), `structuredDelivery: true` (built-in typed delivery schema) or custom `outputSchema`; automatically records a zero-intrusion pre-turn git snapshot |
 | `codex_watch` | Wait quietly on a single `threadId` OR multiplex across multiple parallel `threadIds: [...]` via `Promise.race` |
 | `codex_steer` | **Interrupt-first course correction** (default `strategy="interrupt"`): kills any running `exec`/turn immediately via `turn/interrupt` and dispatches your correction on the same thread (supports `images`/`mentions`); pass `strategy="queue"` to wait via native `turn/steer` |
 | `codex_interrupt` | Hard interrupt (`turn/interrupt`), optionally dispatching a corrected `followUpPrompt` |
-| `codex_respond` | Approve (`accept`/`acceptForSession`) or decline gated commands/file edits, answer `ask_supervisor`, or answer `requestUserInput` |
+| `codex_respond` | Approve (`accept`/`acceptForSession`) or decline gated commands/file edits, approve/reject synchronous `submit_plan` blueprints, answer `ask_supervisor`, or answer `requestUserInput` |
 | `codex_revert` | Roll back conversation history (`thread/revert`) with optional **atomic workspace rollback** (`restoreFiles: true` from pre-turn git snapshot), or fork a clean branch (`fork: true`) |
+| `codex_handoff` | **Clean Dead-End Handoff**: atomically restore disk files to pre-attempt snapshot, close polluted thread, and launch a clean worker inheriting scope/worktree/gates with a terse 1-3 line pitfall guide |
 | `codex_compact` | Compact high-context threads in place via native `thread/compact/start` and re-anchor active plan, `allowedPaths`, and Harness rules |
 | `codex_review` | Launch an unbiased read-only blind reviewer (`structured` JSON `outputSchema` or native `review/start`) surfacing blocking bugs, missing edge cases, and scope violations |
 | `codex_worktree` | Inspect branch `diff`, `merge` back to the main branch, or `remove` an isolated session worktree |

@@ -359,6 +359,63 @@ export function normalizeCommandSignature(command) {
   return raw.replace(/\s+/g, " ").trim().slice(0, 160);
 }
 
+export function stripShellWrapper(command) {
+  let s = normalizeCommandSignature(command);
+  const m = s.match(/^(?:\/(?:usr\/)?bin\/)?(?:zsh|bash|sh)\s+-[a-z]*c\s+([\s\S]+)$/);
+  if (m) {
+    s = m[1].trim();
+    if (
+      (s.startsWith('"') && s.endsWith('"')) ||
+      (s.startsWith("'") && s.endsWith("'"))
+    ) {
+      s = s.slice(1, -1).trim();
+    }
+  }
+  return s.replace(/\s+/g, " ").trim();
+}
+
+export function commandMatchesVerifySpec(executedCmd, spec) {
+  const cleanSpec = stripShellWrapper(spec);
+  if (!cleanSpec) return false;
+  const cleanExec = stripShellWrapper(executedCmd);
+  if (!cleanExec) return false;
+  if (cleanExec === cleanSpec) return true;
+  // Allow common wrappers like `cd /repo && npm test` or `NODE_ENV=test npm test`
+  return cleanExec.includes(cleanSpec);
+}
+
+export function tryParseStructuredDelivery(text) {
+  if (!text || typeof text !== "string") return null;
+  const trimmed = text.trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : trimmed;
+  if (!candidate.startsWith("{")) return null;
+  try {
+    const parsed = JSON.parse(candidate);
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      typeof parsed.summary === "string" &&
+      Array.isArray(parsed.changedFiles)
+    ) {
+      return {
+        summary: parsed.summary,
+        changedFiles: parsed.changedFiles.map(String),
+        publicApiChanges: Array.isArray(parsed.publicApiChanges)
+          ? parsed.publicApiChanges.map(String)
+          : [],
+        verificationCommandsRun: Array.isArray(parsed.verificationCommandsRun)
+          ? parsed.verificationCommandsRun
+          : [],
+        risks: Array.isArray(parsed.risks) ? parsed.risks.map(String) : [],
+      };
+    }
+  } catch {
+    // Plain prose reply
+  }
+  return null;
+}
+
 function truncateTail(str, maxChars) {
   if (!str) return "";
   if (str.length <= maxChars) return str;
@@ -436,11 +493,30 @@ export class ThreadMonitor {
       typeof config.onStateChange === "function"
         ? config.onStateChange
         : null;
+    this.onCompletionGateReject =
+      typeof config.onCompletionGateReject === "function"
+        ? config.onCompletionGateReject
+        : null;
     this.askSupervisorEnabled = Boolean(config.askSupervisorEnabled);
+    this.requirePlanApproval = Boolean(config.requirePlanApproval);
     this.autoCompact = Boolean(config.autoCompact);
     this.worktreeInfo = config.worktreeInfo || null;
     this.reviewSourceThreadId = config.reviewSourceThreadId || null;
     this.lastReviewReport = null;
+    this.lastStructuredDelivery = null;
+    this.structuredDelivery = Boolean(config.structuredDelivery);
+    this.verifyCommands = Array.isArray(config.verifyCommands)
+      ? config.verifyCommands.map((c) => String(c || "").trim()).filter(Boolean)
+      : [];
+    this.maxVerifyRetries = Math.max(
+      0,
+      Math.min(3, Number(config.maxVerifyRetries ?? 2)),
+    );
+    this.verifyRetryCount = 0;
+    this.lastFileChangeSeq = 0;
+    this.passedVerifyByCmd = new Map(); // spec -> seq when exitCode===0 occurred
+    this.lastUserPrompt = "";
+    this.sessionBaseSnapshot = null;
     this.turnSnapshots = new Map(); // turnId -> GitSnapshot metadata
     this.autoInterruptedTurnId = null;
     this.createdAt = Date.now();
@@ -748,6 +824,58 @@ export class ThreadMonitor {
     this.pushTrigger("anomaly", detail);
   }
 
+  setVerifyContract({
+    verifyCommands = undefined,
+    maxVerifyRetries = undefined,
+    structuredDelivery = undefined,
+  } = {}) {
+    if (Array.isArray(verifyCommands)) {
+      this.verifyCommands = verifyCommands
+        .map((c) => String(c || "").trim())
+        .filter(Boolean);
+    }
+    if (maxVerifyRetries !== undefined) {
+      this.maxVerifyRetries = Math.max(0, Math.min(3, Number(maxVerifyRetries)));
+    }
+    if (structuredDelivery !== undefined) {
+      this.structuredDelivery = Boolean(structuredDelivery);
+    }
+    this.verifyRetryCount = 0;
+    this.lastFileChangeSeq = 0;
+    this.passedVerifyByCmd.clear();
+  }
+
+  getMissingVerifyCommands() {
+    if (!this.verifyCommands || this.verifyCommands.length === 0) return [];
+    const missing = [];
+    for (const spec of this.verifyCommands) {
+      const passedSeq = this.passedVerifyByCmd.get(spec) || 0;
+      const valid =
+        passedSeq > 0 &&
+        (this.lastFileChangeSeq === 0 || passedSeq > this.lastFileChangeSeq);
+      if (!valid) {
+        missing.push(spec);
+      }
+    }
+    return missing;
+  }
+
+  getCompletionGateStatus() {
+    if (!this.verifyCommands || this.verifyCommands.length === 0) return null;
+    const missingCommands = this.getMissingVerifyCommands();
+    return {
+      enabled: true,
+      verifyCommands: [...this.verifyCommands],
+      passed: missingCommands.length === 0,
+      missingCommands,
+      retryCount: this.verifyRetryCount,
+      maxVerifyRetries: this.maxVerifyRetries,
+      retriesExhausted:
+        missingCommands.length > 0 &&
+        this.verifyRetryCount >= this.maxVerifyRetries,
+    };
+  }
+
   _notifyGuardHit(lessonId, guardType, detail = {}) {
     if (!lessonId) return;
     const hitKey = `${this.activeTurnId || "idle"}:${lessonId}:${guardType}`;
@@ -780,7 +908,11 @@ export class ThreadMonitor {
 
   _notifyWaiters(reason) {
     for (const waiter of [...this.waiters]) {
-      if (!waiter.wakeOn || waiter.wakeOn.has(reason)) {
+      if (
+        !waiter.wakeOn ||
+        waiter.wakeOn.has(reason) ||
+        (reason === "plan_approval" && waiter.wakeOn.has("plan_ready"))
+      ) {
         waiter.wake(reason);
       }
     }
@@ -897,8 +1029,12 @@ export class ThreadMonitor {
       case "turn/diff/updated": {
         if (this._isStaleTurnNotification(params)) break;
         const diff = params?.diff || "";
+        const nextHash = computeDiffHash(diff);
+        if (nextHash && nextHash !== this.diffHash) {
+          this.lastFileChangeSeq = this.seq + 1;
+        }
         this.diffText = diff;
-        this.diffHash = computeDiffHash(diff);
+        this.diffHash = nextHash;
         this.diffStats = parseUnifiedDiffStats(diff);
         this.consecutiveReadOnlyChecks = 0;
         this.readOnlyRepeatCounts.clear();
@@ -1081,10 +1217,18 @@ export class ThreadMonitor {
             this.commandsById.set(item.id, entry);
             this.commands.push(entry);
           }
+          if (entry.exitCode === 0 && this.verifyCommands.length > 0) {
+            for (const spec of this.verifyCommands) {
+              if (commandMatchesVerifySpec(entry.command, spec)) {
+                this.passedVerifyByCmd.set(spec, this.seq);
+              }
+            }
+          }
           this._checkCommandLoop(entry);
         } else if (item.type === "fileChange") {
           this.consecutiveReadOnlyChecks = 0;
           this.readOnlyRepeatCounts.clear();
+          this.lastFileChangeSeq = this.seq;
           const paths = extractFilePathsFromChangeItem(item);
           this._checkScopeViolations(paths, "file_change_completed");
           this._checkEditThrash(paths);
@@ -1126,6 +1270,63 @@ export class ThreadMonitor {
             activeTurnId: this.activeTurnId,
           });
           break;
+        }
+
+        // Parse optional structured delivery JSON if present on latest agent message
+        const finalMsg =
+          this.agentMessages[this.agentMessages.length - 1]?.text ||
+          this.currentAgentMessage ||
+          "";
+        const parsedDelivery = tryParseStructuredDelivery(finalMsg);
+        if (parsedDelivery) {
+          this.lastStructuredDelivery = parsedDelivery;
+        }
+
+        // Completion Gate (Zero-token verification bounce):
+        // If verifyCommands were declared and any command has NOT passed AFTER the last fileChange,
+        // silently bounce Codex back to run & pass verification (up to maxVerifyRetries) without waking Antigravity!
+        if (status === "completed" && this.verifyCommands.length > 0) {
+          const missingCommands = this.getMissingVerifyCommands();
+          if (
+            missingCommands.length > 0 &&
+            this.verifyRetryCount < this.maxVerifyRetries &&
+            this.onCompletionGateReject
+          ) {
+            this.verifyRetryCount += 1;
+            const gateDetail = {
+              turnId,
+              missingCommands,
+              attempt: this.verifyRetryCount,
+              maxVerifyRetries: this.maxVerifyRetries,
+              lastFileChangeSeq: this.lastFileChangeSeq,
+            };
+            this.recordEvent("completion_gate_rejected", gateDetail);
+            this.recordFailureSignal("completion_gate_rejected", {
+              ...gateDetail,
+              message: `Attempted to complete without passing verification command(s) after final edit: ${missingCommands.join(", ")}`,
+            });
+            // Stay logically inProgress so active codex_watch keeps waiting silently during the auto-bounce
+            this.turnStatus = "inProgress";
+            this.lastCompletedTurnId = turnId;
+            if (this.activeTurnId === turnId) {
+              this.activeTurnId = null;
+            }
+            this.activeItemId = null;
+            this.activeItemStartedAt = null;
+            this._emitStateChange("completion_gate_rejected");
+            try {
+              this.onCompletionGateReject({
+                threadId: this.threadId,
+                ...gateDetail,
+              });
+            } catch {
+              // If hook throws synchronously, fall back to waking supervisor below
+              this.turnStatus = status;
+              this.turnCompletedAt = completedAt;
+              this.pushTrigger("turn_completed", { turnId, status, error: this.turnError });
+            }
+            break;
+          }
         }
 
         this.turnStatus = status;
@@ -1336,27 +1537,66 @@ export class ThreadMonitor {
     if (method === "item/tool/call") {
       const toolName = params?.tool || "unknown_tool";
       const isSupervisorCall = toolName === "ask_supervisor";
+      const isPlanApproval = toolName === "submit_plan";
+      const argsObj = params?.arguments ?? {};
+
+      if (isPlanApproval) {
+        const stepsArr = Array.isArray(argsObj.steps)
+          ? argsObj.steps.map((s) =>
+              typeof s === "string"
+                ? { step: s, status: "pending" }
+                : { step: String(s?.step || s), status: s?.status || "pending" },
+            )
+          : [];
+        this.plan = {
+          explanation: argsObj.summary
+            ? String(argsObj.summary)
+            : "Submitted synchronous implementation blueprint (0 files modified yet).",
+          steps: stepsArr,
+          filesToModify: Array.isArray(argsObj.filesToModify)
+            ? argsObj.filesToModify.map(String)
+            : [],
+          risks: Array.isArray(argsObj.risks) ? argsObj.risks.map(String) : [],
+          verification: Array.isArray(argsObj.verification)
+            ? argsObj.verification.map(String)
+            : [],
+          awaitingApproval: true,
+          turnId: params?.turnId || this.activeTurnId,
+          updatedAt: Date.now(),
+        };
+      }
+
       const pending = {
         requestId: nextRequestKey,
         rpcId,
-        kind: isSupervisorCall ? "ask_supervisor" : "dynamic_tool",
+        kind: isPlanApproval
+          ? "plan_approval"
+          : isSupervisorCall
+            ? "ask_supervisor"
+            : "dynamic_tool",
         method,
         threadId: this.threadId,
         turnId: params?.turnId || this.activeTurnId,
         itemId: params?.callId || null,
-        summary: isSupervisorCall
-          ? `Codex asked supervisor: ${params?.arguments?.question || JSON.stringify(params?.arguments || {})}`
-          : `Dynamic tool call: ${toolName}`,
+        summary: isPlanApproval
+          ? `Blueprint awaiting approval (${Array.isArray(argsObj.filesToModify) ? argsObj.filesToModify.length : 0} files, ${Array.isArray(argsObj.steps) ? argsObj.steps.length : 0} steps)`
+          : isSupervisorCall
+            ? `Codex asked supervisor: ${argsObj.question || JSON.stringify(argsObj)}`
+            : `Dynamic tool call: ${toolName}`,
         details: {
           tool: toolName,
           callId: params?.callId || null,
-          arguments: params?.arguments ?? {},
+          arguments: argsObj,
         },
         createdAt: Date.now(),
       };
       this._registerPendingRequest(
         pending,
-        isSupervisorCall ? "ask_supervisor" : "approval_required",
+        isPlanApproval
+          ? "plan_approval"
+          : isSupervisorCall
+            ? "ask_supervisor"
+            : "approval_required",
       );
       return { autoHandled: false, pendingRequest: pending };
     }
@@ -1656,12 +1896,18 @@ export class ThreadMonitor {
     if (this.pendingRequests.size > 0) {
       const firstPending = this.pendingRequests.values().next().value;
       const reason =
-        firstPending.kind === "ask_supervisor"
-          ? "ask_supervisor"
-          : firstPending.kind === "user_input"
-            ? "user_input"
-            : "approval_required";
-      if (!wakeSet || wakeSet.has(reason)) {
+        firstPending.kind === "plan_approval"
+          ? "plan_approval"
+          : firstPending.kind === "ask_supervisor"
+            ? "ask_supervisor"
+            : firstPending.kind === "user_input"
+              ? "user_input"
+              : "approval_required";
+      const matchesWakeSet =
+        !wakeSet ||
+        wakeSet.has(reason) ||
+        (reason === "plan_approval" && wakeSet.has("plan_ready"));
+      if (matchesWakeSet) {
         return this.buildDigest(reason, this._drainMatchingTriggers(wakeSet));
       }
     }
@@ -1762,6 +2008,7 @@ export class ThreadMonitor {
   _pickPrimaryReason(triggers) {
     if (!triggers || triggers.length === 0) return "heartbeat";
     const priority = [
+      "plan_approval",
       "ask_supervisor",
       "user_input",
       "approval_required",
@@ -1855,6 +2102,11 @@ export class ThreadMonitor {
           }
         : null;
 
+    const completionGate = this.getCompletionGateStatus();
+    const structuredDelivery =
+      this.lastStructuredDelivery ||
+      (latestAgentMsg ? tryParseStructuredDelivery(latestAgentMsg) : null);
+
     return {
       wakeReason,
       healthy,
@@ -1867,6 +2119,9 @@ export class ThreadMonitor {
       pendingRequests,
       anomalies,
       plan: planSummary,
+      completionGate,
+      structuredDelivery,
+      suggestHandoff: this.failureSignals.length >= 3,
       activitySummary: {
         activeItem: activeItem
           ? {
@@ -1900,6 +2155,9 @@ export class ThreadMonitor {
 
   _buildHint(wakeReason, pendingRequests, healthy = true, learningSummary = null) {
     if (pendingRequests.length > 0) {
+      if (pendingRequests[0].kind === "plan_approval") {
+        return `Codex is FROZEN before editing any file, awaiting blueprint approval (${pendingRequests[0].requestId}). Review steps & filesToModify, then call codex_respond(requestId, decision="accept"|"decline", reply="...").`;
+      }
       return `Codex is PAUSED waiting on ${pendingRequests.length} pending request(s). Call codex_respond(requestId, ...) to approve/decline/reply (or codex_interrupt to cancel the turn), then call codex_watch.`;
     }
     switch (wakeReason) {

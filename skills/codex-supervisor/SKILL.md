@@ -43,8 +43,12 @@ Examples:
 - Quickly read key entry points/interfaces so you can give Codex a crisp spec and explicit `allowedPaths`.
 
 ### 2. Start Session, Open Live Panel & Dispatch (Non-Blocking)
-1. Call `codex_session_start` (`cwd`, clear `name`, `mode: "balanced"`, `allowedPaths`, `useHarness: true` by default; pass `worktree: true` when running parallel workers on the same repo to isolate them in `.codex-supervisor/worktrees/<slug>`). Check `harnessApplied` to see which contextually-routed rules and runtime guards (`blockCommandRegex`, `forbidPaths`, `forbidDiffRegex`) were automatically armed.
-2. Call `codex_dispatch` with clear goals, constraints, optional `images` (local screenshot paths) and `mentions` (key files so Codex skips blind searching), and exact verification commands. Every dispatch silently records a zero-intrusion git tree snapshot for atomic rollback.
+1. Call `codex_session_start` (`cwd`, clear `name`, `mode: "balanced"`, `allowedPaths`, `useHarness: true` by default).
+   - Pass `worktree: true` when running parallel workers on the same repo to isolate them in `.codex-supervisor/worktrees/<slug>`.
+   - Pass `requirePlanApproval: true` on large/risky tasks to arm the synchronous **`submit_plan` Phase Gate** (Codex freezes at 0 file edits until you approve its blueprint via `codex_respond`).
+   - Pass `verifyCommands: ["npm test"]` to arm the zero-token **Completion Gate** (auto-bounces up to 2 times without waking you if Codex forgot to re-run tests after its final edit).
+   - Pass `structuredDelivery: true` to enforce the built-in typed JSON delivery contract (`summary`, `changedFiles`, `publicApiChanges`, `verificationCommandsRun`, `risks`) so your context stays clean.
+2. Call `codex_dispatch` with clear goals, constraints, optional `images` / `mentions`, `verifyCommands`, and `structuredDelivery`. Every dispatch silently records a zero-intrusion git tree snapshot for atomic rollback.
 3. Call `codex_open_monitor(threadId)` once after dispatching (or whenever the user asks to watch Codex) so Antigravity opens/focuses the embedded **Codex Live** side pane.
 
 ### 3. Quiet Checkpoint Watch Loop (`codex_watch` — Single or Multiplexed)
@@ -52,7 +56,8 @@ Repeatedly call `codex_watch(threadId)` — OR pass `codex_watch(threadIds: [id1
 
 | `wakeReason` | What happened | How to respond |
 | :--- | :--- | :--- |
-| `plan_ready` | Codex published its plan before coding. | Good → `codex_watch`. Minor tweak → `codex_steer` then `codex_watch`. Wrong direction → `codex_interrupt(followUpPrompt: ...)` right away. |
+| `plan_approval` | **Synchronous Phase Gate (`submit_plan`)**: Codex is FROZEN with 0 file edits waiting for blueprint approval. | Review `steps`, `filesToModify`, `risks`. Approve via `codex_respond(requestId, decision: "accept", reply?)` or reject via `decision: "decline", reply: "<changes>"`. |
+| `plan_ready` | Codex published an async plan update. | Good → `codex_watch`. Minor tweak → `codex_steer`. Wrong direction → `codex_interrupt(followUpPrompt)`. |
 | `approval_required` | Codex paused on a dangerous command, out-of-scope/sensitive edit, or learned harness guard. | Inspect `pendingRequests`. Safe → `codex_respond(requestId, decision: "accept")`. Disallowed → `codex_respond(requestId, decision: "decline", steerAfter: "<why & alternative>")` or `"cancel"`. |
 | `ask_supervisor` / `user_input` | Codex paused to ask a question. | Answer technical/architecture questions directly via `codex_respond(requestId, reply: "...")`. Escalate to the human user only for genuine product ambiguity. |
 | `anomaly` | Watchdog flagged `code_smell` (defensive bloat / swallowed errors / lint bypass / skipped tests), `redundant_check_spam`, `loop_detected`, `scope_violation`, `large_diff`, `stall_detected`, or `context_pressure`. | **Act immediately — do not wait for it to finish bad work.** Inspect briefly if needed, then interrupt (`codex_interrupt(followUpPrompt)`) or steer (`codex_steer`) with a terse 2-part message (错因 + 怎么做) to make Codex redo it cleanly. Roll back via `codex_revert` if context is polluted. |
@@ -63,9 +68,10 @@ Repeatedly call `codex_watch(threadId)` — OR pass `codex_watch(threadIds: [id1
 ### Intervention Strategy (Interrupt-First!)
 - **`codex_steer(threadId, message)` (Default: `strategy="interrupt"`)**: Immediately aborts any in-flight shell `exec` or active generation via `turn/interrupt` and dispatches your terse 2-part correction (`错因 + 怎么做`) on the same thread (preserving full history).
 - **`codex_steer(threadId, message, strategy="queue")`**: Uses native `turn/steer` (waits for the current `exec` command to finish). Use ONLY when an expensive command (e.g., GPU benchmark/compile) must NOT be aborted and you only want a follow-up note queued afterward.
-- **`codex_interrupt` / `codex_revert` / `codex_compact`**:
+- **`codex_interrupt` / `codex_revert` / `codex_handoff` / `codex_compact`**:
   - Use `codex_interrupt` to stop without redirecting (or with `followUpPrompt`).
   - Use `codex_revert(threadId, restoreFiles: true)` for atomic **code + conversation** rollback using the pre-turn git tree snapshot (preserves gitignored and pre-existing untracked files).
+  - Use `codex_handoff(threadId, lessonsLearned: [...])` when a thread hits a dead end (`suggestHandoff === true` / ≥3 failures): atomically restores disk files, closes the polluted thread, and launches a fresh clean worker with ONLY the task + a 3-line pitfall guide.
   - Use `codex_compact(threadId)` when context fills >= 85% to compact in-place via `thread/compact/start` and re-anchor plan/scope/harness rules.
 
 ### 4. Independent Verification, Blind Review & Worktree Merge

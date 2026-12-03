@@ -81,7 +81,7 @@ describe("MCP stdio server protocol", () => {
 
       const list = await mcp.rpc("tools/list");
       const toolsByName = new Map(list.result.tools.map((t) => [t.name, t]));
-      assert.equal(toolsByName.size, 18);
+      assert.equal(toolsByName.size, 19);
       for (const expected of [
         "codex_status",
         "codex_session_start",
@@ -91,6 +91,7 @@ describe("MCP stdio server protocol", () => {
         "codex_interrupt",
         "codex_respond",
         "codex_revert",
+        "codex_handoff",
         "codex_compact",
         "codex_review",
         "codex_worktree",
@@ -129,6 +130,7 @@ describe("MCP stdio server protocol", () => {
         "create_session",
         "fork",
         "revert",
+        "handoff",
         "compact",
         "review",
         "review_reject",

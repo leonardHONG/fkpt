@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, it } from "node:test";
 import { SupervisorService } from "../server/supervisor-service.mjs";
 import {
@@ -1055,5 +1059,319 @@ describe("SupervisorService end-to-end state machine", () => {
     assert.equal(snap2.selected.diffUnchanged, true);
     assert.equal(snap2.selected.diff, "");
     assert.equal(listCalls, listBefore + 1, "2s micro-cache should avoid redundant daemon thread/list RPC");
+  });
+
+  it("Completion Gate silently auto-bounces unverified edits up to maxVerifyRetries and wakes once verification passes or retries exhaust", async () => {
+    const client = new MockCodexClient();
+    let turnNum = 1;
+    client.rpcHandlers.set("thread/start", (params) => ({
+      thread: { id: "thr_gate", cwd: params.cwd },
+      cwd: params.cwd,
+    }));
+    client.rpcHandlers.set("turn/start", () => ({
+      turn: { id: `turn_g_${turnNum++}`, status: "inProgress" },
+    }));
+
+    const svc = new SupervisorService({
+      client,
+      defaultMode: "balanced",
+      runtimeStatePath: null,
+    });
+    await svc.startSession({ cwd: "/repo", name: "Gate Worker" });
+    await svc.dispatch({
+      threadId: "thr_gate",
+      prompt: "Refactor parser",
+      verifyCommands: ["npm test"],
+      maxVerifyRetries: 2,
+      snapshot: false,
+    });
+
+    // Start watching in background — MUST stay silent through auto-bounces!
+    const watchPromise = svc.watch({ threadId: "thr_gate", waitSeconds: 5 });
+
+    // Turn 1: runs npm test (passes), THEN edits a file right before finishing without re-running npm test!
+    client.emit("notification", {
+      method: "item/completed",
+      params: {
+        threadId: "thr_gate",
+        turnId: "turn_g_1",
+        item: { id: "c1", type: "commandExecution", command: "npm test", status: "completed", exitCode: 0 },
+      },
+    });
+    client.emit("notification", {
+      method: "item/completed",
+      params: {
+        threadId: "thr_gate",
+        turnId: "turn_g_1",
+        item: { id: "fc1", type: "fileChange", changes: [{ path: "src/parser.js" }] },
+      },
+    });
+    client.emit("notification", {
+      method: "turn/completed",
+      params: { threadId: "thr_gate", turn: { id: "turn_g_1", status: "completed", items: [] } },
+    });
+
+    // Wait a tick for silent auto-bounce Turn 2 to dispatch
+    await new Promise((r) => setTimeout(r, 25));
+    const bounces1 = client.requests.filter((r) => r.method === "turn/start");
+    assert.equal(bounces1.length, 2, "Expected silent Completion Gate auto-bounce #1");
+    assert.match(bounces1[1].params.input[0].text, /Completion Gate 1\/2/);
+
+    // Turn 2: forgets again -> silent auto-bounce #2
+    client.emit("notification", {
+      method: "turn/completed",
+      params: { threadId: "thr_gate", turn: { id: "turn_g_2", status: "completed", items: [] } },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    const bounces2 = client.requests.filter((r) => r.method === "turn/start");
+    assert.equal(bounces2.length, 3, "Expected silent Completion Gate auto-bounce #2");
+    assert.match(bounces2[2].params.input[0].text, /Completion Gate 2\/2/);
+
+    // Turn 3: finally runs wrapped `/bin/zsh -lc "npm test"` with exitCode=0 -> Completion Gate passes and wakes Antigravity!
+    client.emit("notification", {
+      method: "item/completed",
+      params: {
+        threadId: "thr_gate",
+        turnId: "turn_g_3",
+        item: {
+          id: "c2",
+          type: "commandExecution",
+          command: '/bin/zsh -lc "npm test"',
+          status: "completed",
+          exitCode: 0,
+        },
+      },
+    });
+    client.emit("notification", {
+      method: "turn/completed",
+      params: { threadId: "thr_gate", turn: { id: "turn_g_3", status: "completed", items: [] } },
+    });
+
+    const digest = await watchPromise;
+    assert.equal(digest.wakeReason, "turn_completed");
+    assert.equal(digest.completionGate.passed, true);
+    assert.equal(digest.completionGate.retryCount, 2);
+
+    // Also verify retry exhaustion wakes supervisor instead of looping forever
+    await svc.dispatch({
+      threadId: "thr_gate",
+      prompt: "Another edit",
+      verifyCommands: ["npm run lint"],
+      maxVerifyRetries: 1,
+      snapshot: false,
+    });
+    const wExhaust = svc.watch({ threadId: "thr_gate", waitSeconds: 5 });
+    client.emit("notification", {
+      method: "turn/completed",
+      params: { threadId: "thr_gate", turn: { id: "turn_g_4", status: "completed", items: [] } },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    client.emit("notification", {
+      method: "turn/completed",
+      params: { threadId: "thr_gate", turn: { id: "turn_g_5", status: "completed", items: [] } },
+    });
+    const exhaustDigest = await wExhaust;
+    assert.equal(exhaustDigest.wakeReason, "turn_completed");
+    assert.equal(exhaustDigest.completionGate.passed, false);
+    assert.equal(exhaustDigest.completionGate.retriesExhausted, true);
+    assert.deepEqual(exhaustDigest.completionGate.missingCommands, ["npm run lint"]);
+  });
+
+  it("Phase Gate (submit_plan), Typed Delivery Contract (structuredDelivery), and Clean Handoff (codex_handoff) work end-to-end", async () => {
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "codex-handoff-"));
+    execFileSync("git", ["init", "-q"], { cwd: tmpRepo });
+    execFileSync("git", ["config", "user.name", "Test Bot"], { cwd: tmpRepo });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: tmpRepo });
+    fs.writeFileSync(path.join(tmpRepo, ".gitignore"), ".env\n.codex-supervisor/\n", "utf8");
+    fs.writeFileSync(path.join(tmpRepo, "app.js"), "export const auth = 'v1';\n", "utf8");
+    execFileSync("git", ["add", "."], { cwd: tmpRepo });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: tmpRepo });
+    fs.writeFileSync(path.join(tmpRepo, ".env"), "API_KEY=keep\n", "utf8");
+
+    try {
+      const client = new MockCodexClient();
+      let tidSeq = 1;
+      let turnSeq = 1;
+      client.rpcHandlers.set("thread/start", (params) => ({
+        thread: { id: `thr_p_${tidSeq++}`, cwd: params.cwd },
+        cwd: params.cwd,
+      }));
+      client.rpcHandlers.set("turn/start", () => ({
+        turn: { id: `turn_p_${turnSeq++}`, status: "inProgress" },
+      }));
+
+      const svc = new SupervisorService({
+        client,
+        defaultMode: "balanced",
+        globalHarnessPath: path.join(tmpRepo, ".codex-supervisor", "global-test-harness.json"),
+        runtimeStatePath: null,
+      });
+
+      // 1. Start with Phase Gate + Typed Delivery + Completion Gate
+      const sess = await svc.startSession({
+        cwd: tmpRepo,
+        name: "Auth Refactor",
+        requirePlanApproval: true,
+        structuredDelivery: true,
+        verifyCommands: ["npm test"],
+      });
+      const startReq = client.requests.find((r) => r.method === "thread/start");
+      const dynNames = (startReq.params.dynamicTools || []).map((t) => t.name);
+      assert.ok(dynNames.includes("ask_supervisor"));
+      assert.ok(dynNames.includes("submit_plan"));
+      assert.match(startReq.params.developerInstructions, /MANDATORY PHASE GATE/);
+
+      // 2. Dispatch -> captures sessionBaseSnapshot & injects STANDARD_DELIVERY_OUTPUT_SCHEMA
+      await svc.dispatch({
+        threadId: sess.threadId,
+        prompt: "Migrate auth to JWT refresh flow",
+      });
+      const firstTurnStart = client.requests.find((r) => r.method === "turn/start");
+      assert.ok(firstTurnStart.params.outputSchema?.properties?.publicApiChanges);
+
+      // 3. Codex calls synchronous `submit_plan` -> freezes before any file edits and wakes supervisor!
+      client.emit("serverRequest", {
+        id: 901,
+        method: "item/tool/call",
+        params: {
+          threadId: sess.threadId,
+          turnId: "turn_p_1",
+          callId: "call_plan_1",
+          tool: "submit_plan",
+          arguments: {
+            summary: "Add JWT refresh middleware",
+            steps: ["Create refresh helper", "Wire middleware", "Run tests"],
+            filesToModify: ["app.js"],
+            risks: ["Token clock skew"],
+          },
+        },
+      });
+      const dPlan = await svc.watch({ threadId: sess.threadId, waitSeconds: 2 });
+      assert.equal(dPlan.wakeReason, "plan_approval");
+      assert.equal(dPlan.pendingRequests[0].kind, "plan_approval");
+      assert.equal(svc.monitors.get(sess.threadId).plan.awaitingApproval, true);
+
+      // Reject first blueprint, then approve revised blueprint
+      await svc.respond({
+        requestId: dPlan.pendingRequests[0].requestId,
+        decision: "decline",
+        reply: "Reuse existing token util instead of writing a new helper",
+      });
+      assert.equal(client.serverResponses[0].result.success, false);
+      assert.match(client.serverResponses[0].result.contentItems[0].text, /Reuse existing token util/);
+
+      client.emit("serverRequest", {
+        id: 902,
+        method: "item/tool/call",
+        params: {
+          threadId: sess.threadId,
+          turnId: "turn_p_1",
+          callId: "call_plan_2",
+          tool: "submit_plan",
+          arguments: {
+            summary: "Reuse token util",
+            steps: ["Update app.js"],
+            filesToModify: ["app.js"],
+          },
+        },
+      });
+      const dPlan2 = await svc.watch({ threadId: sess.threadId, waitSeconds: 2 });
+      await svc.respond({
+        requestId: dPlan2.pendingRequests[0].requestId,
+        decision: "accept",
+        reply: "Looks good, go ahead.",
+      });
+      assert.equal(client.serverResponses[1].result.success, true);
+      assert.equal(svc.monitors.get(sess.threadId).plan.awaitingApproval, false);
+
+      // 4. Simulate Codex corrupting workspace & creating junk file, then getting stuck -> Clean Handoff!
+      fs.writeFileSync(path.join(tmpRepo, "app.js"), "BROKEN CODE\n", "utf8");
+      fs.writeFileSync(path.join(tmpRepo, "junk-temp.js"), "junk\n", "utf8");
+      const oldMon = svc.monitors.get(sess.threadId);
+      oldMon.recordFailureSignal("loop_detected", { command: "npm test", message: "Looped 3x" });
+      oldMon.recordFailureSignal("supervisor_steered", { message: "Do not rewrite token parser" });
+      oldMon.recordFailureSignal("code_smell", { message: "Added as any" });
+
+      // Simulate old turn stopped
+      client.emit("notification", {
+        method: "turn/completed",
+        params: { threadId: sess.threadId, turn: { id: "turn_p_1", status: "interrupted", items: [] } },
+      });
+
+      const handoff = await svc.handoffSession({
+        threadId: sess.threadId,
+        restoreFiles: true,
+        lessonsLearned: ["Use existing verifyToken helper", "Do not modify token parser"],
+        recordToHarness: true,
+      });
+
+      assert.equal(handoff.oldThreadId, sess.threadId);
+      assert.equal(handoff.newThreadId, "thr_p_2");
+      assert.equal(handoff.filesRestored.restored, true);
+      assert.equal(handoff.recordedLessonsCount, 2);
+      assert.equal(svc.monitors.has(sess.threadId), false, "Old polluted thread must be detached");
+      assert.equal(svc.monitors.has("thr_p_2"), true, "New clean thread must be supervised");
+
+      // Workspace atomically restored to pre-attempt state, junk removed, .env untouched!
+      assert.equal(fs.readFileSync(path.join(tmpRepo, "app.js"), "utf8"), "export const auth = 'v1';\n");
+      assert.equal(fs.existsSync(path.join(tmpRepo, "junk-temp.js")), false);
+      assert.equal(fs.readFileSync(path.join(tmpRepo, ".env"), "utf8"), "API_KEY=keep\n");
+
+      // New worker inherited requirePlanApproval + verifyCommands + structuredDelivery + pitfall brief
+      const newMon = svc.monitors.get("thr_p_2");
+      assert.equal(newMon.requirePlanApproval, true);
+      assert.equal(newMon.structuredDelivery, true);
+      assert.deepEqual(newMon.verifyCommands, ["npm test"]);
+      const handoffTurnReq = client.requests.find(
+        (r) => r.method === "turn/start" && r.params.threadId === "thr_p_2",
+      );
+      assert.match(handoffTurnReq.params.input[0].text, /Use existing verifyToken helper/);
+
+      // 5. New clean worker passes verification and emits Typed Delivery JSON -> parsed automatically!
+      client.emit("notification", {
+        method: "item/completed",
+        params: {
+          threadId: "thr_p_2",
+          turnId: handoff.dispatched.turnId,
+          item: { id: "cmd_ok", type: "commandExecution", command: "npm test", status: "completed", exitCode: 0 },
+        },
+      });
+      client.emit("notification", {
+        method: "item/completed",
+        params: {
+          threadId: "thr_p_2",
+          turnId: handoff.dispatched.turnId,
+          item: {
+            id: "msg_deliv",
+            type: "agentMessage",
+            text: JSON.stringify({
+              summary: "Migrated auth to JWT refresh flow cleanly.",
+              changedFiles: ["app.js"],
+              publicApiChanges: ["export function refreshJwt()"],
+              verificationCommandsRun: [{ command: "npm test", passed: true, notes: "all green" }],
+              risks: [],
+            }),
+          },
+        },
+      });
+      client.emit("notification", {
+        method: "turn/completed",
+        params: {
+          threadId: "thr_p_2",
+          turn: { id: handoff.dispatched.turnId, status: "completed", items: [] },
+        },
+      });
+
+      const finalDigest = await svc.watch({ threadId: "thr_p_2", waitSeconds: 2 });
+      assert.equal(finalDigest.wakeReason, "turn_completed");
+      assert.equal(finalDigest.completionGate.passed, true);
+      assert.equal(finalDigest.structuredDelivery.changedFiles[0], "app.js");
+      assert.equal(
+        finalDigest.structuredDelivery.publicApiChanges[0],
+        "export function refreshJwt()",
+      );
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
   });
 });

@@ -124,6 +124,10 @@ function buildStaticShell() {
           </div>
         </div>
         <div class="ns-field">
+          <label for="ns-verify">交卷验收门禁命令（可选，逗号分隔，末次改代码后必跑通否则自动打回）</label>
+          <input id="ns-verify" type="text" placeholder="如：npm test, npm run lint（留空不启用）" autocomplete="off" />
+        </div>
+        <div class="ns-field">
           <label for="ns-prompt">首条任务指令（可选）</label>
           <textarea id="ns-prompt" placeholder="可选：创建后立即派发给 Codex 的任务（留空则创建待命会话，Cmd/Ctrl+Enter 提交）"></textarea>
         </div>
@@ -131,6 +135,14 @@ function buildStaticShell() {
           <label class="ns-check" title="在 .codex-supervisor/worktrees/ 下创建独立 Git 分支沙盒，避免并行任务互相踩踏">
             <input id="ns-worktree" type="checkbox" />
             <span>🌿 独立 Git Worktree 沙盒</span>
+          </label>
+          <label class="ns-check" title="启用 submit_plan 同步阻塞闸门：Codex 改第一行代码前必须提交施工图等待批复">
+            <input id="ns-plan-gate" type="checkbox" />
+            <span>📐 动工前强制审图 (submit_plan)</span>
+          </label>
+          <label class="ns-check" title="强制最终回复输出标准 JSON 交付单（摘要、改动文件、接口变更、验证命令、风险）">
+            <input id="ns-structured" type="checkbox" />
+            <span>📦 强类型交付单</span>
           </label>
           <label class="ns-check" title="当上下文使用率 >= 85% 时在回合间隙自动原地压缩并重锚定计划与 Harness">
             <input id="ns-autocompact" type="checkbox" />
@@ -201,7 +213,10 @@ function buildStaticShell() {
   const nsModeEl = document.getElementById("ns-mode");
   const nsSandboxEl = document.getElementById("ns-sandbox");
   const nsPromptEl = document.getElementById("ns-prompt");
+  const nsVerifyEl = document.getElementById("ns-verify");
   const nsWorktreeEl = document.getElementById("ns-worktree");
+  const nsPlanGateEl = document.getElementById("ns-plan-gate");
+  const nsStructuredEl = document.getElementById("ns-structured");
   const nsAutoCompactEl = document.getElementById("ns-autocompact");
   const btnNewSession = document.getElementById("btn-new-session");
   const attachBarEl = document.getElementById("attach-bar");
@@ -226,7 +241,10 @@ function buildStaticShell() {
     if (clearFields) {
       nsNameEl.value = "";
       nsPromptEl.value = "";
+      nsVerifyEl.value = "";
       nsWorktreeEl.checked = false;
+      nsPlanGateEl.checked = false;
+      nsStructuredEl.checked = false;
       nsAutoCompactEl.checked = false;
     }
   };
@@ -274,7 +292,10 @@ function buildStaticShell() {
     const mode = nsModeEl.value || "balanced";
     const sandbox = nsSandboxEl.value || "workspace-write";
     const prompt = nsPromptEl.value.trim();
+    const verifyCommands = parseCsvList(nsVerifyEl.value);
     const worktree = Boolean(nsWorktreeEl.checked);
+    const requirePlanApproval = Boolean(nsPlanGateEl.checked);
+    const structuredDelivery = Boolean(nsStructuredEl.checked);
     const autoCompact = Boolean(nsAutoCompactEl.checked);
     const mentions = parseCsvList(attachMentionsEl.value);
     const images = parseCsvList(attachImagesEl.value);
@@ -287,6 +308,9 @@ function buildStaticShell() {
         mode,
         sandbox,
         worktree,
+        requirePlanApproval,
+        verifyCommands: verifyCommands.length ? verifyCommands : undefined,
+        structuredDelivery,
         autoCompact,
         prompt: prompt || undefined,
         mentions: mentions.length ? mentions : undefined,
@@ -509,6 +533,22 @@ function buildStaticShell() {
           );
         },
       );
+    } else if (action === "handoff") {
+      await runUiAction(
+        { action: "handoff", threadId, restoreFiles: true },
+        (res) => {
+          state.activeTab = "live";
+          state.lastTabRenderKey = "";
+          const restored = res?.result?.filesRestored?.restored;
+          setToast(
+            restored
+              ? "🔄 已原子回滚工作区并用干净上下文新线程接力重做"
+              : "🔄 已用干净上下文新线程接力重做",
+            "ok",
+          );
+        },
+        { redirectToReturnedThread: true },
+      );
     }
   });
 
@@ -523,6 +563,16 @@ function buildStaticShell() {
     if (action === "compact") {
       await runUiAction({ action: "compact", threadId, reanchor: true }, () =>
         setToast("🗜 已原地压缩上下文并重锚定计划与 Harness", "ok"),
+      );
+    } else if (action === "handoff") {
+      await runUiAction(
+        { action: "handoff", threadId, restoreFiles: true },
+        () => {
+          state.activeTab = "live";
+          state.lastTabRenderKey = "";
+          setToast("🔄 已原子回滚并切换至干净上下文新线程接力", "ok");
+        },
+        { redirectToReturnedThread: true },
       );
     } else if (action === "worktree_merge") {
       await runUiAction(
@@ -590,6 +640,28 @@ function buildStaticShell() {
     const decision = btn.dataset.decision || undefined;
     const kind = btn.dataset.kind;
     const draft = (state.replyDrafts.get(requestId) || "").trim();
+
+    if (kind === "plan_approval") {
+      await runUiAction(
+        {
+          action: "respond",
+          threadId,
+          requestId,
+          decision: decision || "accept",
+          reply: draft || undefined,
+        },
+        () => {
+          state.replyDrafts.delete(requestId);
+          setToast(
+            decision === "decline"
+              ? "↩ 已退回施工图，要求 Codex 修改后重新提交"
+              : "✅ 已批复施工图，Codex 开始动工",
+            "ok",
+          );
+        },
+      );
+      return;
+    }
 
     if (kind === "ask_supervisor" || kind === "user_input") {
       if (!draft) {
@@ -1111,6 +1183,9 @@ function renderSelectedThread(snap) {
           `<button class="btn-ghost btn-xs" data-action="revert" data-restore-files="${sel.canRevertFiles ? "true" : "false"}" ${boundAttrs} ${disabledAttr} title="${sel.canRevertFiles ? "原子回滚本轮对话与本地工作区文件快照" : "回滚本轮对话历史"}">⏪ 回滚本轮</button>`,
         );
       }
+      extraSupervisedBtns.push(
+        `<button class="btn-ghost btn-xs" data-action="handoff" ${boundAttrs} ${disabledAttr} title="死胡同干净换人：原子回滚磁盘 + 关闭污染旧线程 + 开干净新线程带避坑指南重做">🔄 换人接力</button>`,
+      );
     }
     if (ctxPct != null && ctxPct >= 75 && !running) {
       extraSupervisedBtns.push(
@@ -1147,6 +1222,19 @@ function renderSelectedThread(snap) {
       ${sel.source === "supervised" ? `<span class="pill pill-live">监工 · ${esc(sel.mode || "balanced")}</span>` : `<span class="pill">守护进程旁观</span>`}
       ${sel.writerLocked ? `<span class="pill pill-warn">🔒 桌面端锁定</span>` : sel.desktopOwned ? `<span class="pill">Codex Desktop</span>` : ""}
       ${sel.worktree && !sel.worktree.cleanedUp ? `<span class="pill pill-running" title="${esc(sel.worktree.worktreePath)}">🌿 ${esc(sel.worktree.branch)}</span>` : ""}
+      ${sel.requirePlanApproval ? `<span class="pill">📐 审图闸门</span>` : ""}
+      ${
+        sel.completionGate?.enabled
+          ? `<span class="pill ${sel.completionGate.passed ? "pill-live" : sel.completionGate.retriesExhausted ? "pill-danger" : "pill-warn"}" title="${esc(sel.completionGate.verifyCommands.join(" ; "))}">${
+              sel.completionGate.passed
+                ? "✅ 验货通过"
+                : sel.completionGate.retriesExhausted
+                  ? "⚠ 验货未过"
+                  : `⏳ 验货门禁 (${sel.completionGate.verifyCommands.length})`
+            }</span>`
+          : ""
+      }
+      ${sel.structuredDelivery ? `<span class="pill">📦 强类型交付</span>` : ""}
       ${sel.forkedFromId ? `<span class="pill" title="分叉自 ${esc(sel.forkedFromId)}">⑂ Fork</span>` : ""}
       ${sel.compactionCount > 0 ? `<span class="pill">🗜 已压缩 ${sel.compactionCount} 次</span>` : ""}
       ${sel.model ? `<span class="pill">${esc(sel.model)}</span>` : ""}
@@ -1213,6 +1301,18 @@ function renderSelectedThread(snap) {
       </div>
     `);
   }
+  if (sel.suggestHandoff && sel.source === "supervised" && !running) {
+    utilBanners.push(`
+      <div class="util-banner warn">
+        <div class="util-banner-text">
+          <span>🔄 <b>检测到多次纠偏/异常 (${sel.failureSignalCount})</b> · 避免上下文污染降智，建议一键原子回滚并开干净新线程带避坑指南接力</span>
+        </div>
+        <div class="util-banner-actions">
+          <button class="btn-primary btn-xs" data-action="handoff" ${boundAttrs} ${disabledAttr}>🔄 干净换人接力</button>
+        </div>
+      </div>
+    `);
+  }
   utilSlot.innerHTML = utilBanners.join("");
 
   // Live banner when actively running
@@ -1252,36 +1352,66 @@ function renderSelectedThread(snap) {
       <div class="pending-zone">
         ${pending
           .map((req) => {
+            const isPlanGate = req.kind === "plan_approval";
             const isAsk = req.kind === "ask_supervisor" || req.kind === "user_input";
             const draft = state.replyDrafts.get(req.requestId) || "";
-            const body = isAsk
-              ? JSON.stringify(req.details?.arguments || req.details?.questions || {}, null, 2)
-              : req.details?.command ||
-                (req.details?.paths || []).join("\n") ||
-                JSON.stringify(req.details || {}, null, 2);
+            const planArgs = isPlanGate ? req.details?.arguments || {} : null;
+            const body = isPlanGate
+              ? [
+                  planArgs.summary ? `方案概要：${planArgs.summary}` : "",
+                  Array.isArray(planArgs.filesToModify) && planArgs.filesToModify.length
+                    ? `拟改动文件：${planArgs.filesToModify.join(", ")}`
+                    : "",
+                  Array.isArray(planArgs.steps) && planArgs.steps.length
+                    ? `施工步骤：\n${planArgs.steps.map((s, idx) => `  ${idx + 1}. ${s}`).join("\n")}`
+                    : "",
+                  Array.isArray(planArgs.risks) && planArgs.risks.length
+                    ? `风险点：\n${planArgs.risks.map((r) => `  - ${r}`).join("\n")}`
+                    : "",
+                  Array.isArray(planArgs.verification) && planArgs.verification.length
+                    ? `验证命令：${planArgs.verification.join(" ; ")}`
+                    : "",
+                ]
+                  .filter(Boolean)
+                  .join("\n")
+              : isAsk
+                ? JSON.stringify(req.details?.arguments || req.details?.questions || {}, null, 2)
+                : req.details?.command ||
+                  (req.details?.paths || []).join("\n") ||
+                  JSON.stringify(req.details || {}, null, 2);
             const reasons = (req.riskReasons || []).length
               ? `<div style="font-size:11px;color:var(--danger)">拦截原因：${esc(req.riskReasons.join(", "))}</div>`
               : "";
             const escalatePrompt = `Codex 会话 ${sel.threadId} 正在等待处理（${req.requestId}: ${req.summary}）。请查看并帮我拍板回复。`;
+            const titleIcon = isPlanGate
+              ? "📐 施工图同步阻塞审批（0 文件改动）"
+              : isAsk
+                ? "🙋 Codex 主动求助"
+                : "🛡 审批拦截";
             return `
-              <div class="pending-card ${isAsk ? "ask" : ""}">
+              <div class="pending-card ${isAsk || isPlanGate ? "ask" : ""}">
                 <div class="pending-title">
-                  <span>${isAsk ? "🙋 Codex 主动求助" : "🛡 审批拦截"} · ${esc(req.summary)}</span>
+                  <span>${titleIcon} · ${esc(req.summary)}</span>
                   <span class="pill">${esc(req.requestId)}</span>
                 </div>
                 ${reasons}
                 <div class="pending-code">${esc(body)}</div>
                 <div class="pending-controls">
-                  <input class="pending-input" data-reply-req="${esc(req.requestId)}" value="${esc(draft)}" placeholder="${isAsk ? "输入给 Codex 的答复…" : "可选：附带一句话纠偏说明 (steerAfter)…"}">
+                  <input class="pending-input" data-reply-req="${esc(req.requestId)}" value="${esc(draft)}" placeholder="${isPlanGate ? "可选：修改意见（如：第 2 步复用现有 helper）…" : isAsk ? "输入给 Codex 的答复…" : "可选：附带一句话纠偏说明 (steerAfter)…"}">
                   ${
-                    isAsk
-                      ? `<button class="btn-primary" ${boundAttrs} ${disabledAttr} data-respond-req="${esc(req.requestId)}" data-kind="${esc(req.kind)}">回复 Codex</button>`
-                      : `
-                        <button class="btn-success" ${boundAttrs} ${disabledAttr} data-respond-req="${esc(req.requestId)}" data-kind="${esc(req.kind)}" data-decision="accept">放行</button>
-                        <button class="btn-ghost" ${boundAttrs} ${disabledAttr} data-respond-req="${esc(req.requestId)}" data-kind="${esc(req.kind)}" data-decision="acceptForSession" title="本会话内同类操作自动放行">本会话放行</button>
-                        <button class="btn-danger" ${boundAttrs} ${disabledAttr} data-respond-req="${esc(req.requestId)}" data-kind="${esc(req.kind)}" data-decision="decline">拒绝</button>
-                        <button class="btn-ghost" ${boundAttrs} ${disabledAttr} data-respond-req="${esc(req.requestId)}" data-kind="${esc(req.kind)}" data-decision="cancel">打断回合</button>
+                    isPlanGate
+                      ? `
+                        <button class="btn-success" ${boundAttrs} ${disabledAttr} data-respond-req="${esc(req.requestId)}" data-kind="plan_approval" data-decision="accept">✅ 批复动工</button>
+                        <button class="btn-danger" ${boundAttrs} ${disabledAttr} data-respond-req="${esc(req.requestId)}" data-kind="plan_approval" data-decision="decline">↩ 退回重拟</button>
                       `
+                      : isAsk
+                        ? `<button class="btn-primary" ${boundAttrs} ${disabledAttr} data-respond-req="${esc(req.requestId)}" data-kind="${esc(req.kind)}">回复 Codex</button>`
+                        : `
+                          <button class="btn-success" ${boundAttrs} ${disabledAttr} data-respond-req="${esc(req.requestId)}" data-kind="${esc(req.kind)}" data-decision="accept">放行</button>
+                          <button class="btn-ghost" ${boundAttrs} ${disabledAttr} data-respond-req="${esc(req.requestId)}" data-kind="${esc(req.kind)}" data-decision="acceptForSession" title="本会话内同类操作自动放行">本会话放行</button>
+                          <button class="btn-danger" ${boundAttrs} ${disabledAttr} data-respond-req="${esc(req.requestId)}" data-kind="${esc(req.kind)}" data-decision="decline">拒绝</button>
+                          <button class="btn-ghost" ${boundAttrs} ${disabledAttr} data-respond-req="${esc(req.requestId)}" data-kind="${esc(req.kind)}" data-decision="cancel">打断回合</button>
+                        `
                   }
                   ${
                     canSendHostMessage()
@@ -1358,6 +1488,8 @@ function computeTabRenderKey(sel, harness) {
     (sel.agentMessages || []).length,
     (sel.anomalies || []).length,
     sel.lastReviewReport?.completedAt || 0,
+    sel.lastStructuredDelivery?.summary?.length || 0,
+    sel.completionGate ? `${sel.completionGate.passed}:${sel.completionGate.retryCount}` : "",
     cmdsSig,
     harnessSig,
     collapseSig,
@@ -1512,6 +1644,84 @@ function renderBlindReviewCard(sel) {
   `;
 }
 
+function renderStructuredDeliveryCard(sel) {
+  const d = sel.lastStructuredDelivery;
+  if (!d) return "";
+  const tid = sel.threadId;
+  const cwd = sel.cwd || "";
+  const key = `delivery:${tid}`;
+  const open = isSectionExpanded(state, key, true);
+  const ctxId = canUpdateHostContext()
+    ? registerHostContextPayload(
+        `delivery:${tid}`,
+        "结构化交付单",
+        `[Codex Typed Delivery Contract]\nThread: ${tid}\n${JSON.stringify(d, null, 2)}`,
+      )
+    : null;
+
+  return `
+    <div class="card ${open ? "open" : ""}">
+      <button type="button" class="acc-toggle" data-acc-key="${esc(key)}" data-acc-default="true">
+        <span class="acc-left">
+          <span class="chev">▸</span>
+          <span>📦 结构化交付单 (Typed Delivery)</span>
+          ${!open ? `<span class="acc-preview">${esc(d.summary)}</span>` : ""}
+        </span>
+        <span class="acc-right"><span class="pill pill-live">${(d.changedFiles || []).length} 文件</span></span>
+      </button>
+      ${
+        open
+          ? `
+            <div class="card-body">
+              <div style="font-weight:550;margin-bottom:6px">${esc(d.summary)}</div>
+              ${
+                d.changedFiles?.length
+                  ? `
+                    <div class="review-section-title">改动文件</div>
+                    <div class="file-chips" style="margin-bottom:6px">
+                      ${d.changedFiles
+                        .map((f) => {
+                          const abs = f.startsWith("/") ? f : cwd ? `${cwd.replace(/\/+$/, "")}/${f}` : f;
+                          return `<button type="button" class="file-chip" data-open-file="${esc(abs)}">${esc(f)}</button>`;
+                        })
+                        .join("")}
+                    </div>
+                  `
+                  : ""
+              }
+              ${
+                d.publicApiChanges?.length
+                  ? `<div class="review-section-title">接口/契约变更</div><ul class="review-list">${d.publicApiChanges.map((a) => `<li><code>${esc(a)}</code></li>`).join("")}</ul>`
+                  : ""
+              }
+              ${
+                d.verificationCommandsRun?.length
+                  ? `<div class="review-section-title">验收命令结果</div><ul class="review-list">${d.verificationCommandsRun
+                      .map(
+                        (v) =>
+                          `<li><span class="pill ${v.passed ? "pill-live" : "pill-danger"}">${v.passed ? "PASS" : "FAIL"}</span> <code>${esc(v.command)}</code>${v.notes ? ` — ${esc(v.notes)}` : ""}</li>`,
+                      )
+                      .join("")}</ul>`
+                  : ""
+              }
+              ${
+                d.risks?.length
+                  ? `<div class="review-section-title">遗留风险 / 待确认</div><ul class="review-list">${d.risks.map((r) => `<li>${esc(r)}</li>`).join("")}</ul>`
+                  : ""
+              }
+              ${
+                ctxId
+                  ? `<div class="inline-card-actions"><button type="button" class="btn-ghost btn-xs" data-ctx-id="${esc(ctxId)}">📎 挂载交付单到对话</button></div>`
+                  : ""
+              }
+            </div>
+          `
+          : ""
+      }
+    </div>
+  `;
+}
+
 function renderLiveTab(sel) {
   const blocks = [];
   const tid = sel.threadId;
@@ -1552,6 +1762,11 @@ function renderLiveTab(sel) {
   // 1b. Structured Blind Review Report card (if available)
   if (sel.lastReviewReport) {
     blocks.push(renderBlindReviewCard(sel));
+  }
+
+  // 1c. Typed Structured Delivery Contract card (if available)
+  if (sel.lastStructuredDelivery) {
+    blocks.push(renderStructuredDeliveryCard(sel));
   }
 
   // 2. Plan card (collapsible; open by default while running or incomplete)
