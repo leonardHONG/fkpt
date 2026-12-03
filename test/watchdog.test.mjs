@@ -1847,4 +1847,75 @@ describe("P0 & P1 architecture regression suite", () => {
     assert.equal(secondTurn.params.model, "gpt-6.2-astra");
     assert.equal(secondTurn.params.effort, "ultra");
   });
+
+  it("accountQuota fetches balance & reset countdown, strips PII, updates on push notifications, and supports refresh_quota", async () => {
+    const client = new MockCodexClient();
+    let readCount = 0;
+    client.rpcHandlers.set("account/rateLimits/read", () => {
+      readCount += 1;
+      return {
+        ordinaryUsageAllowed: true,
+        accountId: "secret-account-id",
+        rateLimits: {
+          limitId: "codex",
+          planType: "pro",
+          spendControlReached: false,
+          primary: {
+            usedPercent: readCount === 1 ? 15 : 22,
+            windowDurationMins: 10080,
+            resetsAt: 1796891059,
+          },
+          secondary: {
+            usedPercent: 30,
+            windowDurationMins: 300,
+            resetsAt: 1796300000,
+          },
+          credits: {
+            hasCredits: true,
+            unlimited: false,
+            balance: readCount === 1 ? "62179.88" : "62150.10",
+          },
+        },
+        rateLimitResetCredits: {
+          availableCount: 2,
+        },
+      };
+    });
+
+    const svc = new SupervisorService({ client, runtimeStatePath: null });
+    const snap = await svc.getMonitorSnapshot({});
+    assert.equal(snap.accountQuota.available, true);
+    assert.equal(snap.accountQuota.planType, "pro");
+    assert.equal(snap.accountQuota.primary.usedPercent, 15);
+    assert.equal(snap.accountQuota.primary.remainingPercent, 85);
+    assert.equal(snap.accountQuota.secondary.remainingPercent, 70);
+    assert.equal(snap.accountQuota.credits.balanceNumber, 62179.88);
+    assert.equal(snap.accountQuota.resetCreditsCount, 2);
+    assert.equal("accountId" in snap.accountQuota, false, "Must never expose accountId");
+
+    // Explicit refresh_quota action forces a fresh RPC read bypassing the 30s cache
+    const refreshed = await svc.executeUiAction({ action: "refresh_quota" });
+    assert.equal(refreshed.ok, true);
+    assert.equal(readCount, 2);
+    assert.equal(refreshed.result.accountQuota.primary.usedPercent, 22);
+    assert.equal(refreshed.result.accountQuota.credits.balanceNumber, 62150.1);
+
+    // Live push notification `account/rateLimits/updated` updates cache without extra RPC
+    client.emit("notification", {
+      method: "account/rateLimits/updated",
+      params: {
+        ordinaryUsageAllowed: true,
+        rateLimits: {
+          limitId: "codex",
+          planType: "pro",
+          primary: { usedPercent: 40, windowDurationMins: 10080, resetsAt: 1796891059 },
+          credits: { hasCredits: true, unlimited: false, balance: "62100.00" },
+        },
+      },
+    });
+    const snapPush = await svc.getMonitorSnapshot({});
+    assert.equal(readCount, 2, "Should serve live pushed cache without redundant RPC");
+    assert.equal(snapPush.accountQuota.primary.remainingPercent, 60);
+    assert.equal(snapPush.accountQuota.credits.balanceNumber, 62100);
+  });
 });

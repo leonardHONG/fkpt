@@ -936,6 +936,7 @@ export const TOOL_DEFINITIONS = [
             "worktree_remove",
             "respond",
             "set_model_config",
+            "refresh_quota",
             "harness_toggle",
             "harness_delete",
             "harness_sync_agents",

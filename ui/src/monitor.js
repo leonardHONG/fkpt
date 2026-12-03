@@ -333,6 +333,7 @@ function buildStaticShell() {
 
           <footer class="composer-wrap">
             <div id="toast-bar" class="toast-float"></div>
+            <div id="quota-shell" class="quota-shell"></div>
             <div class="composer-island">
               <div id="attach-bar" class="attach-bar hidden">
                 <input id="attach-mentions" class="attach-input" type="text" placeholder="@文件引用（逗号分隔，如 src/auth.ts）" autocomplete="off" />
@@ -448,12 +449,65 @@ function buildStaticShell() {
     if (state.moreMenuOpen && !ev.target.closest(".more-menu-wrap")) {
       closeMoreMenu(true);
     }
+    if (state.quotaPopoverOpen && !ev.target.closest("#quota-shell")) {
+      state.quotaPopoverOpen = false;
+      if (state.snapshot) renderAccountQuotaBar(state.snapshot);
+    }
   });
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
       if (state.moreMenuOpen) closeMoreMenu(true);
+      if (state.quotaPopoverOpen) {
+        state.quotaPopoverOpen = false;
+        if (state.snapshot) renderAccountQuotaBar(state.snapshot);
+      }
       if (state.sidebarDrawerOpen) closeHistoryDrawer();
       if (!drawerEl.classList.contains("hidden")) closeNewSessionDrawer(false);
+    }
+  });
+
+  const refreshQuotaNow = async () => {
+    if (state.quotaRefreshing) return;
+    state.quotaRefreshing = true;
+    if (state.snapshot) renderAccountQuotaBar(state.snapshot);
+    try {
+      const actionEpoch = state.selectionEpoch;
+      const target = getActionTarget(state);
+      const res = await host.callTool("codex_ui_action", {
+        action: "refresh_quota",
+        threadId: target.threadId || undefined,
+      });
+      if (res?.isError) {
+        setToast(res.content?.[0]?.text || "额度检测失败", "err");
+        return;
+      }
+      const snap = res?.structuredContent?.snapshot;
+      if (snap) {
+        applySnapshot(snap, {
+          epoch: actionEpoch,
+          requestedThreadId: target.threadId || undefined,
+        });
+      }
+      const q = res?.structuredContent?.actionResult?.result?.accountQuota || snap?.accountQuota;
+      setToast(q ? "余额与额度已刷新" : "当前账号暂未返回余额/额度数据", q ? "ok" : "warn");
+    } catch (err) {
+      setToast(`额度刷新失败: ${err?.message || err}`, "err");
+    } finally {
+      state.quotaRefreshing = false;
+      if (state.snapshot) renderAccountQuotaBar(state.snapshot);
+    }
+  };
+
+  document.getElementById("quota-shell").addEventListener("click", (ev) => {
+    if (ev.target.closest("[data-refresh-quota]")) {
+      ev.stopPropagation();
+      refreshQuotaNow();
+      return;
+    }
+    if (ev.target.closest("[data-toggle-quota]")) {
+      ev.stopPropagation();
+      state.quotaPopoverOpen = !state.quotaPopoverOpen;
+      if (state.snapshot) renderAccountQuotaBar(state.snapshot);
     }
   });
 
@@ -1121,8 +1175,210 @@ function renderAll() {
 
   renderRecentCwdOptions(snap);
   renderModelAndEffortControls(snap);
+  renderAccountQuotaBar(snap);
   renderThreadLists(snap);
   renderSelectedThread(snap);
+}
+
+function formatQuotaWindowShort(mins) {
+  if (!mins) return "额度";
+  if (mins >= 10000) return "周额度";
+  if (mins >= 1400) return `${Math.round(mins / 1440)}天额度`;
+  if (mins >= 60) return `${Math.round(mins / 60)}h额度`;
+  return `${mins}m额度`;
+}
+
+function formatQuotaWindowLong(mins) {
+  if (!mins) return "当前额度窗口";
+  if (mins >= 10000) return "7 天额度窗口";
+  if (mins >= 1400) return `${Math.round(mins / 1440)} 天额度窗口`;
+  if (mins >= 60) return `${Math.round(mins / 60)} 小时额度窗口`;
+  return `${mins} 分钟额度窗口`;
+}
+
+function formatResetCountdown(resetsAtSec) {
+  if (!resetsAtSec) return "";
+  const diff = Math.floor(resetsAtSec - Date.now() / 1000);
+  if (diff <= 0) return "即将刷新";
+  if (diff >= 86400) {
+    const d = Math.floor(diff / 86400);
+    const h = Math.floor((diff % 86400) / 3600);
+    return h > 0 ? `${d}d ${h}h 后刷新` : `${d}d 后刷新`;
+  }
+  if (diff >= 3600) {
+    const h = Math.floor(diff / 3600);
+    const m = Math.floor((diff % 3600) / 60);
+    return m > 0 ? `${h}h ${m}m 后刷新` : `${h}h 后刷新`;
+  }
+  return `${Math.max(1, Math.floor(diff / 60))}m 后刷新`;
+}
+
+function formatResetExact(resetsAtSec) {
+  if (!resetsAtSec) return "";
+  const d = new Date(resetsAtSec * 1000);
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mi = String(d.getMinutes()).padStart(2, "0");
+  return `${mm}/${dd} ${hh}:${mi}`;
+}
+
+function formatCreditsBalance(credits) {
+  if (!credits) return null;
+  if (credits.unlimited) return "无限";
+  if (credits.balanceNumber != null) {
+    return credits.balanceNumber.toLocaleString("en-US", {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    });
+  }
+  if (credits.balance) return String(credits.balance);
+  return credits.hasCredits ? "可用" : "0.00";
+}
+
+function renderQuotaWindowDetail(title, win) {
+  if (!win) return "";
+  const used = Math.max(0, Math.min(100, Number(win.usedPercent) || 0));
+  const rem = Math.max(0, 100 - used);
+  const level = used >= 90 ? "danger" : used >= 70 ? "warn" : "";
+  const countdown = formatResetCountdown(win.resetsAt);
+  const exact = formatResetExact(win.resetsAt);
+  return `
+    <div class="qp-window">
+      <div class="qp-window-top">
+        <span>${esc(title)}</span>
+        <span class="mono" style="color:var(--fg-1);font-weight:600">剩余 ${rem}% <span style="color:var(--fg-3);font-weight:400">(已用 ${used}%)</span></span>
+      </div>
+      <div class="qp-bar-track"><div class="quota-meter-fill ${level}" style="width:${rem}%"></div></div>
+      ${
+        countdown || exact
+          ? `<div class="qp-window-sub"><span>下次刷新：${esc(exact || "-")}</span><span class="mono">${esc(countdown)}</span></div>`
+          : ""
+      }
+    </div>
+  `;
+}
+
+function renderAccountQuotaBar(snap) {
+  const shell = document.getElementById("quota-shell");
+  if (!shell) return;
+  const q = snap?.accountQuota || null;
+  const spinningCls = state.quotaRefreshing ? "spinning" : "";
+
+  if (!q) {
+    if (!snap?.daemon?.connected) {
+      shell.innerHTML = "";
+      return;
+    }
+    shell.innerHTML = `
+      <div class="quota-bar">
+        <button type="button" class="quota-trigger" data-refresh-quota="1" title="点击检测当前账号的余额与额度刷新时间">
+          <span class="quota-left">
+            <span class="dot dot-idle"></span>
+            <span>点击检测余额与额度刷新时间</span>
+          </span>
+        </button>
+        <button id="btn-quota-refresh" type="button" class="btn-quota-refresh ${spinningCls}" data-refresh-quota="1" title="检测余额与额度">${icon("refresh", 12)}</button>
+      </div>
+    `;
+    return;
+  }
+
+  const primary = q.primary || q.secondary || null;
+  const secondary = q.primary && q.secondary ? q.secondary : null;
+  const usedPct = primary ? Math.max(0, Math.min(100, Number(primary.usedPercent) || 0)) : 0;
+  const remPct = Math.max(0, 100 - usedPct);
+  const blocked = !q.ordinaryUsageAllowed || q.spendControlReached;
+  const worstUsed = Math.max(usedPct, secondary ? Number(secondary.usedPercent) || 0 : 0);
+  const severity = blocked || worstUsed >= 90 ? "danger" : worstUsed >= 70 ? "warn" : "";
+  const dotCls = severity === "danger" ? "dot-danger" : severity === "warn" ? "dot-warn" : "dot-live";
+
+  const winLabel = primary ? formatQuotaWindowShort(primary.windowDurationMins) : "额度";
+  const resetText = formatResetCountdown(primary?.resetsAt);
+  const resetExact = formatResetExact(primary?.resetsAt);
+  const balText = formatCreditsBalance(q.credits);
+
+  const secondaryInline = secondary
+    ? `<span class="mono" style="color:var(--fg-3)">${esc(formatQuotaWindowShort(secondary.windowDurationMins))} ${secondary.remainingPercent}%</span>`
+    : "";
+
+  const fetchedStr = q.fetchedAt
+    ? new Date(q.fetchedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
+    : "";
+
+  const popoverHtml = state.quotaPopoverOpen
+    ? `
+      <div id="quota-popover" class="quota-popover" role="dialog" aria-label="余额与额度详情">
+        <div class="qp-head">
+          <span class="qp-title">
+            <span class="dot ${dotCls}"></span>
+            <span>余额与额度状态</span>
+            ${q.planType ? `<span class="tag">${esc(q.planType.toUpperCase())}</span>` : ""}
+          </span>
+          <span class="tag ${blocked ? "tag-danger" : "tag-live"}">${blocked ? "已触限额" : "正常可用"}</span>
+        </div>
+        ${q.primary ? renderQuotaWindowDetail(formatQuotaWindowLong(q.primary.windowDurationMins), q.primary) : ""}
+        ${q.secondary ? renderQuotaWindowDetail(formatQuotaWindowLong(q.secondary.windowDurationMins), q.secondary) : ""}
+        ${(q.extraLimits || [])
+          .map((ex) =>
+            renderQuotaWindowDetail(
+              `${ex.limitName || ex.limitId} (${formatQuotaWindowShort(ex.primary?.windowDurationMins)})`,
+              ex.primary || ex.secondary,
+            ),
+          )
+          .join("")}
+        <div class="qp-grid">
+          <div class="qp-stat">
+            <span class="qp-stat-label">账户余额 (Credits)</span>
+            <span class="qp-stat-val">${esc(balText ?? "未启用")}</span>
+          </div>
+          <div class="qp-stat">
+            <span class="qp-stat-label">免费额度重置券</span>
+            <span class="qp-stat-val">${q.resetCreditsCount > 0 ? `${q.resetCreditsCount} 张可用` : "0 张"}</span>
+          </div>
+        </div>
+        <div class="qp-foot">
+          <span>上次检测 ${esc(fetchedStr || "-")}</span>
+          <button type="button" class="btn-outline btn-xs ${spinningCls}" data-refresh-quota="1">${icon("refresh", 11)}<span>立即刷新</span></button>
+        </div>
+      </div>
+    `
+    : "";
+
+  const tip = [
+    q.planType ? `Plan: ${q.planType.toUpperCase()}` : "",
+    primary ? `${winLabel} 剩余 ${remPct}%（已用 ${usedPct}%）` : "",
+    resetExact ? `刷新时间: ${resetExact} (${resetText})` : "",
+    balText ? `余额: ${balText}` : "",
+    "点击查看详情",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  shell.innerHTML = `
+    ${popoverHtml}
+    <div class="quota-bar ${severity}">
+      <button type="button" class="quota-trigger" data-toggle-quota="1" title="${esc(tip)}">
+        <span class="quota-left">
+          <span class="dot ${dotCls}"></span>
+          <span class="quota-pct mono">${esc(winLabel)} ${remPct}%</span>
+          <span class="quota-meter" aria-hidden="true"><span class="quota-meter-fill ${severity}" style="width:${remPct}%"></span></span>
+          ${secondaryInline}
+          ${resetText ? `<span class="quota-reset">${icon("clock", 11)}<span class="mono">${esc(resetText)}</span></span>` : ""}
+        </span>
+        <span class="quota-right">
+          ${
+            blocked
+              ? `<span class="tag tag-danger">已触限额</span>`
+              : balText != null
+                ? `<span class="quota-balance"><span class="quota-balance-label">余额</span>${esc(balText)}</span>`
+                : ""
+          }
+        </span>
+      </button>
+      <button id="btn-quota-refresh" type="button" class="btn-quota-refresh ${spinningCls}" data-refresh-quota="1" title="立即刷新余额与额度">${icon("refresh", 12)}</button>
+    </div>
+  `;
 }
 
 let lastModelSelectKey = "";

@@ -390,6 +390,10 @@ export class SupervisorService {
       expiresAt: 0,
       data: null,
     };
+    this._accountQuotaCache = {
+      expiresAt: 0,
+      data: null,
+    };
     this.daemonListCacheTtlMs =
       options.daemonListCacheTtlMs !== undefined
         ? Number(options.daemonListCacheTtlMs)
@@ -475,6 +479,7 @@ export class SupervisorService {
 
   _handleMonitorTurnCompleted({ threadId, status }) {
     this._invalidateDaemonListCache();
+    this._accountQuotaCache.expiresAt = 0;
     this._persistRuntimeState();
     const monitor = this.monitors.get(threadId);
     if (!monitor) return;
@@ -574,6 +579,16 @@ export class SupervisorService {
     });
 
     this.client.on("notification", ({ method, params }) => {
+      if (method === "account/rateLimits/updated" && params) {
+        const normalized = this._normalizeAccountQuota(params);
+        if (normalized) {
+          this._accountQuotaCache = {
+            expiresAt: Date.now() + 30_000,
+            data: normalized,
+          };
+        }
+        return;
+      }
       const threadId = params?.threadId || params?.thread?.id;
       if (!threadId) return;
       const monitor = this.monitors.get(threadId);
@@ -2961,13 +2976,19 @@ export class SupervisorService {
     }
     pushCwd(process.cwd());
 
-    const modelCatalog = connection.connected
-      ? await this._getModelCatalog({ force: forceRefresh })
-      : this._modelCatalogCache.data || {
-          defaultModel: null,
-          defaultEffort: null,
-          models: [],
-        };
+    const [modelCatalog, accountQuota] = connection.connected
+      ? await Promise.all([
+          this._getModelCatalog({ force: forceRefresh }),
+          this._getAccountQuota({ force: forceRefresh }),
+        ])
+      : [
+          this._modelCatalogCache.data || {
+            defaultModel: null,
+            defaultEffort: null,
+            models: [],
+          },
+          this._accountQuotaCache.data || null,
+        ];
 
     return {
       generatedAt: Date.now(),
@@ -2993,6 +3014,7 @@ export class SupervisorService {
         defaultMode: this.defaultMode,
       },
       modelCatalog,
+      accountQuota,
       threads,
       selectedThreadId: selectedId,
       selected,
@@ -3070,6 +3092,110 @@ export class SupervisorService {
       data: catalog,
     };
     return catalog;
+  }
+
+  _normalizeQuotaWindow(win) {
+    if (!win || typeof win !== "object") return null;
+    const used = Math.max(0, Math.min(100, Number(win.usedPercent) || 0));
+    const durationMins =
+      win.windowDurationMins != null && Number.isFinite(Number(win.windowDurationMins))
+        ? Number(win.windowDurationMins)
+        : null;
+    const resetsAt =
+      win.resetsAt != null && Number.isFinite(Number(win.resetsAt))
+        ? Number(win.resetsAt)
+        : null;
+    return {
+      usedPercent: used,
+      remainingPercent: Math.max(0, Math.min(100, 100 - used)),
+      windowDurationMins: durationMins,
+      resetsAt,
+    };
+  }
+
+  _normalizeAccountQuota(raw, fetchedAt = Date.now()) {
+    if (!raw || typeof raw !== "object") return null;
+    const rl = raw.rateLimits && typeof raw.rateLimits === "object" ? raw.rateLimits : raw;
+    const primary = this._normalizeQuotaWindow(rl.primary);
+    const secondary = this._normalizeQuotaWindow(rl.secondary);
+    const rawCredits = rl.credits && typeof rl.credits === "object" ? rl.credits : null;
+    const hasAnyData = Boolean(primary || secondary || rawCredits || rl.planType);
+    if (!hasAnyData) return null;
+
+    const balanceStr =
+      rawCredits?.balance != null ? String(rawCredits.balance).trim() : null;
+    const balanceNum =
+      balanceStr != null && balanceStr !== "" && Number.isFinite(Number(balanceStr))
+        ? Number(balanceStr)
+        : null;
+
+    const credits = rawCredits
+      ? {
+          hasCredits: Boolean(rawCredits.hasCredits),
+          unlimited: Boolean(rawCredits.unlimited),
+          balance: balanceStr,
+          balanceNumber: balanceNum,
+        }
+      : null;
+
+    const primaryId = rl.limitId || "codex";
+    const extraLimits = [];
+    if (raw.rateLimitsByLimitId && typeof raw.rateLimitsByLimitId === "object") {
+      for (const [key, entry] of Object.entries(raw.rateLimitsByLimitId)) {
+        if (!entry || typeof entry !== "object") continue;
+        const id = entry.limitId || key;
+        if (id === primaryId) continue;
+        const p = this._normalizeQuotaWindow(entry.primary);
+        const s = this._normalizeQuotaWindow(entry.secondary);
+        if (!p && !s) continue;
+        extraLimits.push({
+          limitId: id,
+          limitName: entry.limitName || id,
+          primary: p,
+          secondary: s,
+        });
+      }
+    }
+
+    const resetCreditsCount = Number(raw?.rateLimitResetCredits?.availableCount) || 0;
+
+    return {
+      available: true,
+      limitId: primaryId,
+      planType: rl.planType ? String(rl.planType) : null,
+      ordinaryUsageAllowed: raw.ordinaryUsageAllowed !== false,
+      spendControlReached: Boolean(rl.spendControlReached),
+      rateLimitReachedType: rl.rateLimitReachedType ? String(rl.rateLimitReachedType) : null,
+      primary,
+      secondary,
+      extraLimits,
+      credits,
+      resetCreditsCount,
+      fetchedAt,
+    };
+  }
+
+  async _getAccountQuota({ force = false } = {}) {
+    const now = Date.now();
+    if (!force && this._accountQuotaCache.data && this._accountQuotaCache.expiresAt > now) {
+      return this._accountQuotaCache.data;
+    }
+
+    try {
+      const res = await this.client.request("account/rateLimits/read", {});
+      const normalized = this._normalizeAccountQuota(res, now);
+      if (normalized) {
+        this._accountQuotaCache = {
+          expiresAt: now + 30_000,
+          data: normalized,
+        };
+        return normalized;
+      }
+    } catch {
+      // Non-fatal: e.g. API-key auth or mock clients without account/rateLimits/read
+    }
+
+    return this._accountQuotaCache.data || null;
   }
 
   _projectSupervisedMonitor(m, { includeDiff = true, lastDiffHash = null } = {}) {
@@ -3757,6 +3883,17 @@ export class SupervisorService {
           steerAfter: args.steerAfter,
         });
         return { ok: true, action, threadId, result: res };
+      }
+
+      case "refresh_quota": {
+        await this.client.ensureConnected();
+        const quota = await this._getAccountQuota({ force: true });
+        return {
+          ok: true,
+          action,
+          threadId: threadId || null,
+          result: { accountQuota: quota },
+        };
       }
 
       case "harness_toggle": {
