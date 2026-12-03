@@ -142,6 +142,59 @@ describe("Learning Failure Harness (HarnessStore)", () => {
       // Delete
       const del = store.deleteLesson({ lessonId: promoted.lesson.id });
       assert.equal(del.deleted, true);
+
+      // Harness 2.0: contextual routing, forbidDiffRegex, blockedCount ROI, and AGENTS.md sync
+      fs.writeFileSync(path.join(projectDir, "package.json"), '{"name":"demo"}\n', "utf8");
+      const cssRule = store.recordLesson({
+        scope: "project",
+        cwd: projectDir,
+        category: "style",
+        rule: "Never use inline console.log or legacyApi in frontend UI components",
+        trigger: "Editing React/CSS UI files",
+        severity: "medium",
+        tags: ["ui", "frontend", "javascript"],
+        guard: { forbidDiffRegex: "\\blegacyApi\\b", forbidPaths: ["ui/legacy"] },
+      });
+      store.recordLesson({
+        scope: "project",
+        cwd: projectDir,
+        category: "architecture",
+        rule: "Always run alembic migrations in dry-run mode first",
+        trigger: "Database schema migrations",
+        severity: "medium",
+        tags: ["database", "alembic", "python"],
+      });
+
+      const routed = store.compileForSession(projectDir, {
+        maxRules: 1,
+        allowedPaths: ["ui/src"],
+        prompt: "Fix frontend button styling",
+      });
+      assert.equal(routed.selectedLessons[0].id, cssRule.lesson.id);
+      assert.equal(routed.runtimeGuards.forbidDiffGuards.length, 1);
+      assert.equal(routed.runtimeGuards.forbidDiffGuards[0].pattern, "\\blegacyApi\\b");
+
+      // Record guard hit & verify ROI
+      const hit = store.recordGuardHit({ lessonId: cssRule.lesson.id, cwd: projectDir });
+      assert.equal(hit.updated, true);
+      assert.equal(hit.blockedCount, 1);
+      const roi = store.getRoiSummary({ cwd: projectDir });
+      assert.equal(roi.totalBlocked, 1);
+
+      // Sync to AGENTS.md idempotently preserving user content
+      const agentsPath = path.join(projectDir, "AGENTS.md");
+      fs.writeFileSync(agentsPath, "# Custom Repo Guide\nKeep this section.\n", "utf8");
+      const sync1 = store.syncToAgentsMd({ cwd: projectDir });
+      assert.ok(sync1.syncedCount >= 2);
+      const content1 = fs.readFileSync(agentsPath, "utf8");
+      assert.match(content1, /Keep this section\./);
+      assert.match(content1, /<!-- codex-supervisor:start -->/);
+      assert.match(content1, /legacyApi/);
+
+      // Re-syncing replaces the managed block in place (no duplicate markers!)
+      store.syncToAgentsMd({ cwd: projectDir });
+      const content2 = fs.readFileSync(agentsPath, "utf8");
+      assert.equal((content2.match(/<!-- codex-supervisor:start -->/g) || []).length, 1);
     } finally {
       tmp.cleanup();
     }

@@ -219,12 +219,30 @@ export function parseUnifiedDiffStats(diffText) {
 const READ_ONLY_CHECK_CMD_RE =
   /^\s*(ls|pwd|cat|head|tail|wc|stat|file|tree|find|rg|grep|ag|fd|git\s+(status|diff|log|show|branch|rev-parse))\b/;
 
+const TEST_FILE_PATH_RE =
+  /(^|\/)(__tests__|tests?|spec)\/|\.(test|spec)\.[cm]?[jt]sx?$|(^|\/)test_[^/]+\.py$|_test\.(go|py|rs|ts|js)$/i;
+
+export function isTestFilePath(filePath) {
+  if (!filePath) return false;
+  return TEST_FILE_PATH_RE.test(String(filePath).replaceAll("\\", "/"));
+}
+
+export function computeDiffHash(diffText) {
+  if (!diffText) return "";
+  return crypto.createHash("sha256").update(String(diffText)).digest("hex").slice(0, 16);
+}
+
 /**
  * Zero-token real-time smell detector on added lines of a unified diff.
  * Catches defensive bloat (swallowed exceptions, excessive try/catch fallback sprawl),
- * lint/type suppressions, and test skipping so the supervisor can interrupt & redo early.
+ * lint/type suppressions, test skipping, and custom Harness forbidDiffRegex guards
+ * so the supervisor can interrupt & redo early.
+ *
+ * Test files (*.test.*, *.spec.*, test/, __tests__/) are exempted from empty-catch and
+ * `as any` / type-suppression checks to prevent false positives on mock setups, while
+ * STILL enforcing .skip/.only and Harness forbidDiffRegex guards.
  */
-export function analyzeDiffCodeSmells(diffText) {
+export function analyzeDiffCodeSmells(diffText, { harnessDiffGuards = [] } = {}) {
   if (!diffText) return [];
   const added = [];
   let currentFile = null;
@@ -240,12 +258,14 @@ export function analyzeDiffCodeSmells(diffText) {
   if (added.length === 0) return [];
 
   const smells = [];
-  const addedJoined = added.map((a) => a.text).join("\n");
+  const nonTestAdded = added.filter((a) => !isTestFilePath(a.file));
+  const nonTestJoined = nonTestAdded.map((a) => a.text).join("\n");
 
-  // 1. Silent / swallowed exceptions (classic defensive anti-pattern)
+  // 1. Silent / swallowed exceptions (exempt test files)
   if (
-    /catch\s*(\([^)]*\))?\s*\{\s*(\/\/[^\n]*)?\s*\}/.test(addedJoined) ||
-    /except(\s+[\w.]+(\s+as\s+\w+)?)?:\s*\n\s*(pass|\.\.\.)\b/.test(addedJoined)
+    nonTestAdded.length > 0 &&
+    (/catch\s*(\([^)]*\))?\s*\{\s*(\/\/[^\n]*)?\s*\}/.test(nonTestJoined) ||
+      /except(\s+[\w.]+(\s+as\s+\w+)?)?:\s*\n\s*(pass|\.\.\.)\b/.test(nonTestJoined))
   ) {
     smells.push({
       smell: "swallowed_error",
@@ -253,8 +273,8 @@ export function analyzeDiffCodeSmells(diffText) {
     });
   }
 
-  // 2. Lint / type suppressions to mask broken code
-  const bypassMatches = added.filter((a) =>
+  // 2. Lint / type suppressions to mask broken code (exempt test files)
+  const bypassMatches = nonTestAdded.filter((a) =>
     /(@ts-ignore|@ts-nocheck|@ts-expect-error|eslint-disable|#\s*type:\s*ignore|#\s*noqa\b|\bas\s+any\b)/.test(
       a.text,
     ),
@@ -263,12 +283,14 @@ export function analyzeDiffCodeSmells(diffText) {
     smells.push({
       smell: "type_or_lint_bypass",
       count: bypassMatches.length,
-      samples: bypassMatches.slice(0, 3).map((m) => `${m.file || "?"}: ${m.text.trim().slice(0, 100)}`),
+      samples: bypassMatches
+        .slice(0, 3)
+        .map((m) => `${m.file || "?"}: ${m.text.trim().slice(0, 100)}`),
       message: `Added ${bypassMatches.length} type/lint suppression(s) (e.g., @ts-ignore / eslint-disable / as any).`,
     });
   }
 
-  // 3. Test weakening / skipping
+  // 3. Test weakening / skipping (enforced across ALL files including tests)
   const skipMatches = added.filter((a) =>
     /\b(it|test|describe)\.(skip|only)\s*\(|\b(xit|xdescribe|xtest)\s*\(|@pytest\.mark\.skip\b|\bt\.Skip\s*\(/.test(
       a.text,
@@ -278,22 +300,24 @@ export function analyzeDiffCodeSmells(diffText) {
     smells.push({
       smell: "test_skipped",
       count: skipMatches.length,
-      samples: skipMatches.slice(0, 3).map((m) => `${m.file || "?"}: ${m.text.trim().slice(0, 100)}`),
+      samples: skipMatches
+        .slice(0, 3)
+        .map((m) => `${m.file || "?"}: ${m.text.trim().slice(0, 100)}`),
       message: `Added ${skipMatches.length} skipped/focused test directive(s) (.skip/.only/pytest.mark.skip).`,
     });
   }
 
-  // 4. Excessive defensive try/catch or typeof/null boilerplate density
-  const tryCount = added.filter((a) => /^\s*try\s*[\{:]/.test(a.text)).length;
-  const redundantTypeofCount = added.filter((a) =>
+  // 4. Excessive defensive try/catch or typeof/null boilerplate density (exempt test files)
+  const tryCount = nonTestAdded.filter((a) => /^\s*try\s*[\{:]/.test(a.text)).length;
+  const redundantTypeofCount = nonTestAdded.filter((a) =>
     /\btypeof\s+\w+\s*[!=]==?\s*["']undefined["']/.test(a.text),
   ).length;
-  if (tryCount >= 4 && added.length <= 120) {
+  if (tryCount >= 4 && nonTestAdded.length <= 120) {
     smells.push({
       smell: "defensive_bloat",
       tryCount,
-      addedLines: added.length,
-      message: `High defensive boilerplate density: ${tryCount} try blocks in ${added.length} added lines.`,
+      addedLines: nonTestAdded.length,
+      message: `High defensive boilerplate density: ${tryCount} try blocks in ${nonTestAdded.length} added lines.`,
     });
   } else if (redundantTypeofCount >= 4) {
     smells.push({
@@ -301,6 +325,30 @@ export function analyzeDiffCodeSmells(diffText) {
       redundantTypeofCount,
       message: `Excessive redundant typeof/undefined checks (${redundantTypeofCount} occurrences).`,
     });
+  }
+
+  // 5. Harness 2.0 custom forbidDiffRegex guards (enforced across ALL files)
+  for (const guard of harnessDiffGuards || []) {
+    if (!guard?.pattern) continue;
+    try {
+      const re = new RegExp(guard.pattern, "i");
+      const matches = added.filter((a) => re.test(a.text));
+      if (matches.length > 0) {
+        smells.push({
+          smell: `harness_diff_guard:${guard.lessonId || guard.pattern}`,
+          lessonId: guard.lessonId || null,
+          rule: guard.rule || null,
+          pattern: guard.pattern,
+          count: matches.length,
+          samples: matches
+            .slice(0, 3)
+            .map((m) => `${m.file || "?"}: ${m.text.trim().slice(0, 100)}`),
+          message: `Matched Harness forbidDiffRegex (${guard.pattern}): ${guard.rule || "forbidden diff pattern"}`,
+        });
+      }
+    } catch {
+      // Ignore invalid regex
+    }
   }
 
   return smells;
@@ -361,6 +409,7 @@ export class ThreadMonitor {
     this.harnessGuards = config.harnessGuards || {
       commandGuards: [],
       forbidPathGuards: [],
+      forbidDiffGuards: [],
     };
     this.injectedLessonIds = Array.isArray(config.injectedLessonIds)
       ? config.injectedLessonIds
@@ -375,6 +424,24 @@ export class ThreadMonitor {
       typeof config.onAutoInterrupt === "function"
         ? config.onAutoInterrupt
         : null;
+    this.onHarnessGuardHit =
+      typeof config.onHarnessGuardHit === "function"
+        ? config.onHarnessGuardHit
+        : null;
+    this.onTurnCompleted =
+      typeof config.onTurnCompleted === "function"
+        ? config.onTurnCompleted
+        : null;
+    this.onStateChange =
+      typeof config.onStateChange === "function"
+        ? config.onStateChange
+        : null;
+    this.askSupervisorEnabled = Boolean(config.askSupervisorEnabled);
+    this.autoCompact = Boolean(config.autoCompact);
+    this.worktreeInfo = config.worktreeInfo || null;
+    this.reviewSourceThreadId = config.reviewSourceThreadId || null;
+    this.lastReviewReport = null;
+    this.turnSnapshots = new Map(); // turnId -> GitSnapshot metadata
     this.autoInterruptedTurnId = null;
     this.createdAt = Date.now();
 
@@ -393,6 +460,7 @@ export class ThreadMonitor {
     this.turnHistory = []; // [{ turnId, status, startedAt, completedAt }]
     this.tokenUsage = null;
     this.contextPressureAlerted = false;
+    this.compactionCount = 0;
     this.failureSignals = []; // structured records for post-turn harness learning
 
     // Telemetry buffers
@@ -409,6 +477,7 @@ export class ThreadMonitor {
     this.commandsById = new Map();
     this.fileChangeCounts = new Map(); // path -> count in current turn
     this.diffText = "";
+    this.diffHash = "";
     this.diffStats = { files: [], addedLines: 0, removedLines: 0, totalChangedLines: 0 };
     this.nextDiffAlertThreshold = this.maxDiffLines;
     this.autoApprovedLog = [];
@@ -424,6 +493,7 @@ export class ThreadMonitor {
     this.readOnlyHintInterval = Number(config.readOnlyHintInterval) || 8;
     this.alertedScopeFiles = new Set();
     this.alertedSmells = new Set();
+    this.recordedGuardHits = new Set(); // `${turnId}:${lessonId}`
     this.alertedLoopCount = 0;
 
     // Event ring buffer + wake queue
@@ -458,6 +528,7 @@ export class ThreadMonitor {
     this.fileChangeCounts.clear();
     this.alertedScopeFiles.clear();
     this.alertedSmells.clear();
+    this.recordedGuardHits.clear();
     this.alertedLoopCount = 0;
     this.nextDiffAlertThreshold = this.maxDiffLines;
     // Clear stale turn completion triggers from earlier turns
@@ -677,6 +748,36 @@ export class ThreadMonitor {
     this.pushTrigger("anomaly", detail);
   }
 
+  _notifyGuardHit(lessonId, guardType, detail = {}) {
+    if (!lessonId) return;
+    const hitKey = `${this.activeTurnId || "idle"}:${lessonId}:${guardType}`;
+    if (this.recordedGuardHits.has(hitKey)) return;
+    this.recordedGuardHits.add(hitKey);
+    if (this.onHarnessGuardHit) {
+      try {
+        this.onHarnessGuardHit({
+          threadId: this.threadId,
+          cwd: this.cwd,
+          lessonId,
+          guardType,
+          detail,
+        });
+      } catch {
+        // Non-fatal
+      }
+    }
+  }
+
+  _emitStateChange(reason) {
+    if (this.onStateChange) {
+      try {
+        this.onStateChange({ threadId: this.threadId, reason });
+      } catch {
+        // Non-fatal
+      }
+    }
+  }
+
   _notifyWaiters(reason) {
     for (const waiter of [...this.waiters]) {
       if (!waiter.wakeOn || waiter.wakeOn.has(reason)) {
@@ -699,6 +800,18 @@ export class ThreadMonitor {
       case "thread/status/changed": {
         this.threadStatus = params?.status?.type || params?.status || this.threadStatus;
         this.recordEvent("thread_status", { status: this.threadStatus });
+        this._emitStateChange("thread_status");
+        break;
+      }
+
+      case "thread/compacted": {
+        this.contextPressureAlerted = false;
+        this.compactionCount += 1;
+        this.recordEvent("thread_compacted", {
+          turnId: params?.turnId || this.activeTurnId,
+          compactionCount: this.compactionCount,
+        });
+        this._emitStateChange("thread_compacted");
         break;
       }
 
@@ -747,6 +860,7 @@ export class ThreadMonitor {
           if (!this.turnStartedAt) this.turnStartedAt = Date.now();
         }
         this.recordEvent("turn_started", { turnId: this.activeTurnId });
+        this._emitStateChange("turn_started");
         break;
       }
 
@@ -784,6 +898,7 @@ export class ThreadMonitor {
         if (this._isStaleTurnNotification(params)) break;
         const diff = params?.diff || "";
         this.diffText = diff;
+        this.diffHash = computeDiffHash(diff);
         this.diffStats = parseUnifiedDiffStats(diff);
         this.consecutiveReadOnlyChecks = 0;
         this.readOnlyRepeatCounts.clear();
@@ -973,6 +1088,14 @@ export class ThreadMonitor {
           const paths = extractFilePathsFromChangeItem(item);
           this._checkScopeViolations(paths, "file_change_completed");
           this._checkEditThrash(paths);
+        } else if (item.type === "contextCompaction") {
+          this.contextPressureAlerted = false;
+          this.compactionCount += 1;
+          this.recordEvent("thread_compacted", {
+            itemId: item.id,
+            compactionCount: this.compactionCount,
+          });
+          this._emitStateChange("thread_compacted");
         }
         break;
       }
@@ -1029,6 +1152,19 @@ export class ThreadMonitor {
           this._notifyWaiters("turn_interrupted");
         } else {
           this.pushTrigger(reason, { turnId, status, error: this.turnError });
+        }
+        this._emitStateChange("turn_completed");
+        if (this.onTurnCompleted) {
+          try {
+            this.onTurnCompleted({
+              threadId: this.threadId,
+              turnId,
+              status,
+              error: this.turnError,
+            });
+          } catch {
+            // Non-fatal
+          }
         }
         break;
       }
@@ -1116,6 +1252,10 @@ export class ThreadMonitor {
         },
         createdAt: Date.now(),
       };
+      for (const r of risk.reasons || []) {
+        const m = String(r).match(/^harness_guard:([^:]+):/);
+        if (m) this._notifyGuardHit(m[1], "command", { command: risk.command });
+      }
       this._registerPendingRequest(pending, "approval_required");
       return { autoHandled: false, pendingRequest: pending };
     }
@@ -1167,6 +1307,10 @@ export class ThreadMonitor {
         },
         createdAt: Date.now(),
       };
+      for (const r of risk.reasons || []) {
+        const m = String(r).match(/^harness_forbid_path:([^:]+):/);
+        if (m) this._notifyGuardHit(m[1], "forbid_path", { paths });
+      }
       this._registerPendingRequest(pending, "approval_required");
       return { autoHandled: false, pendingRequest: pending };
     }
@@ -1269,6 +1413,7 @@ export class ThreadMonitor {
       kind: pending.kind,
       summary: pending.summary,
     });
+    this._emitStateChange("pending_request");
   }
 
   consumePendingRequest(requestId) {
@@ -1280,6 +1425,7 @@ export class ThreadMonitor {
     this.unackedTriggers = this.unackedTriggers.filter(
       (t) => t.detail?.requestId !== requestId,
     );
+    this._emitStateChange("pending_resolved");
     return req;
   }
 
@@ -1296,6 +1442,9 @@ export class ThreadMonitor {
       );
       if (sensitive || !allowed || matchedGuard) {
         this.alertedScopeFiles.add(p);
+        if (matchedGuard) {
+          this._notifyGuardHit(matchedGuard.lessonId, "forbid_path", { path: p, source });
+        }
         violations.push({
           path: p,
           reason: matchedGuard
@@ -1340,12 +1489,20 @@ export class ThreadMonitor {
   }
 
   _checkDiffSmells(diffText) {
-    const smells = analyzeDiffCodeSmells(diffText);
+    const smells = analyzeDiffCodeSmells(diffText, {
+      harnessDiffGuards: this.harnessGuards?.forbidDiffGuards || [],
+    });
     const fresh = smells.filter((s) => !this.alertedSmells.has(s.smell));
     if (fresh.length === 0) return;
 
     for (const s of fresh) {
       this.alertedSmells.add(s.smell);
+      if (s.lessonId) {
+        this._notifyGuardHit(s.lessonId, "forbid_diff_regex", {
+          pattern: s.pattern,
+          samples: s.samples,
+        });
+      }
     }
     const detail = {
       anomalyType: "code_smell",
@@ -1482,8 +1639,12 @@ export class ThreadMonitor {
 
   /**
    * Wait until a matching trigger fires or waitSeconds elapses (quiet heartbeat).
+   * Supports an optional AbortSignal for zero-leak multi-thread Promise.race watching.
    */
-  async watch({ waitSeconds, wakeOn } = {}) {
+  async watch({ waitSeconds, wakeOn, signal } = {}) {
+    if (signal?.aborted) {
+      return { aborted: true, threadId: this.threadId };
+    }
     const effectiveWaitSec = Math.max(
       1,
       Math.min(600, Number(waitSeconds) || this.heartbeatSec || 180),
@@ -1523,20 +1684,25 @@ export class ThreadMonitor {
       );
     }
 
-    // 4. Block on waiter until a trigger fires, a stall occurs, or quiet heartbeat expires
+    // 4. Block on waiter until a trigger fires, a stall occurs, abort signal fires, or quiet heartbeat expires
     const wokenReason = await new Promise((resolve) => {
       let done = false;
       let stallInterval = null;
+      const onAbort = () => finish("__aborted__");
       const finish = (reason) => {
         if (done) return;
         done = true;
         clearTimeout(timer);
         if (stallInterval) clearInterval(stallInterval);
+        if (signal) signal.removeEventListener("abort", onAbort);
         this.waiters.delete(waiter);
         resolve(reason);
       };
       const waiter = { wakeOn: wakeSet, wake: finish };
       const timer = setTimeout(() => finish("heartbeat"), effectiveWaitSec * 1000);
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
 
       if (this.stallSec > 0 && (!wakeSet || wakeSet.has("anomaly"))) {
         const checkIntervalMs = Math.min(5000, Math.max(250, Math.floor((this.stallSec * 1000) / 4)));
@@ -1564,6 +1730,10 @@ export class ThreadMonitor {
 
       this.waiters.add(waiter);
     });
+
+    if (wokenReason === "__aborted__") {
+      return { aborted: true, threadId: this.threadId };
+    }
 
     const drained = this._drainMatchingTriggers(wakeSet);
     const primaryReason =

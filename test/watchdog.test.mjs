@@ -840,5 +840,220 @@ describe("SupervisorService end-to-end state machine", () => {
     assert.equal(snapForked.selected.writerLocked, false);
     assert.equal(snapForked.selected.forkedFromId, "thr_desk");
     assert.equal(snapForked.selected.agentMessages[0].text, "Previous context summary from Desktop.");
+    // Quick Win 1: forked thread from Desktop MUST NOT falsely advertise ask_supervisor
+    assert.ok(
+      !forkReq.params.developerInstructions.includes("ask_supervisor"),
+      "Fork from Desktop thread must not instruct Codex to call non-existent ask_supervisor tool",
+    );
+  });
+
+  it("Quick Wins + v0.3 protocol suite: test-file smell exemption, forbidDiffRegex, multimodal dispatch, multi-watch, compact, blind review, and incremental snapshot", async () => {
+    // 1. Quick Win 2: analyzeDiffCodeSmells exempts test files for `as any` / empty catch, while STILL catching .skip and forbidDiffRegex
+    const testDiff = [
+      "diff --git a/test/auth.test.ts b/test/auth.test.ts",
+      "+++ b/test/auth.test.ts",
+      "+const mockReq = {} as any;",
+      "+try { fn(); } catch {}",
+    ].join("\n");
+    assert.equal(analyzeDiffCodeSmells(testDiff).length, 0);
+
+    const testSkipAndGuardDiff = [
+      "diff --git a/test/auth.test.ts b/test/auth.test.ts",
+      "+++ b/test/auth.test.ts",
+      "+it.skip('broken', () => {});",
+      "+const url = 'https://forbidden-legacy.internal';",
+    ].join("\n");
+    const detected = analyzeDiffCodeSmells(testSkipAndGuardDiff, {
+      harnessDiffGuards: [
+        {
+          lessonId: "les_diff_1",
+          rule: "Never hardcode forbidden-legacy.internal",
+          pattern: "forbidden-legacy\\.internal",
+        },
+      ],
+    });
+    assert.ok(detected.some((s) => s.smell === "test_skipped"));
+    assert.ok(detected.some((s) => s.smell === "harness_diff_guard:les_diff_1"));
+
+    // 2. Service-level tests: multimodal dispatch, attach without ask_supervisor, multiplexed watch(threadIds), compact, blind review, incremental snapshot
+    const client = new MockCodexClient();
+    let startCounter = 1;
+    let turnCounter = 1;
+    let listCalls = 0;
+    client.rpcHandlers.set("thread/start", (params) => ({
+      thread: { id: `thr_${startCounter++}`, cwd: params.cwd, originator: "codex-supervisor" },
+      cwd: params.cwd,
+      model: "gpt-5.4",
+    }));
+    client.rpcHandlers.set("thread/resume", ({ threadId }) => ({
+      thread: { id: threadId, cwd: "/repo", originator: "Codex Desktop" },
+      cwd: "/repo",
+    }));
+    client.rpcHandlers.set("turn/start", () => ({
+      turn: { id: `turn_${turnCounter++}`, status: "inProgress" },
+    }));
+    client.rpcHandlers.set("thread/compact/start", () => ({ ok: true }));
+    client.rpcHandlers.set("thread/inject_items", () => ({ ok: true }));
+    client.rpcHandlers.set("review/start", () => ({
+      reviewThreadId: "thr_rev",
+      turn: { id: `turn_${turnCounter++}`, status: "inProgress" },
+    }));
+    client.rpcHandlers.set("thread/loaded/list", () => ({ data: ["thr_1", "thr_2"] }));
+    client.rpcHandlers.set("thread/list", () => {
+      listCalls += 1;
+      return { data: [] };
+    });
+
+    const svc = new SupervisorService({
+      client,
+      defaultMode: "balanced",
+      runtimeStatePath: null,
+      daemonListCacheTtlMs: 5000,
+    });
+
+    // Quick Win 1: attach (thread/resume) MUST NOT advertise ask_supervisor
+    await svc.startSession({ threadId: "thr_existing", cwd: "/repo" });
+    const resumeReq = client.requests.find((r) => r.method === "thread/resume");
+    assert.ok(!resumeReq.params.developerInstructions.includes("ask_supervisor"));
+
+    // Multimodal dispatch (localImage + mention)
+    const s1 = await svc.startSession({ cwd: "/repo", name: "Worker 1" });
+    const s2 = await svc.startSession({ cwd: "/repo", name: "Worker 2" });
+    const d1 = await svc.dispatch({
+      threadId: s1.threadId,
+      prompt: "Fix button contrast",
+      images: ["/tmp/bug.png"],
+      mentions: ["src/button.css"],
+      snapshot: false,
+    });
+    assert.equal(d1.attachments.images, 1);
+    assert.equal(d1.attachments.mentions, 1);
+    const turnStartReq = client.requests.find(
+      (r) => r.method === "turn/start" && r.params.threadId === s1.threadId,
+    );
+    assert.equal(turnStartReq.params.input[1].type, "localImage");
+    assert.equal(turnStartReq.params.input[2].type, "mention");
+    assert.equal(turnStartReq.params.input[2].name, "button.css");
+
+    await svc.dispatch({ threadId: s2.threadId, prompt: "Add API test", snapshot: false });
+
+    // Multiplexed codex_watch(threadIds: [s1, s2]): wakes immediately on s2 and leaks ZERO waiters on s1!
+    const multiWatchPromise = svc.watch({
+      threadIds: [s1.threadId, s2.threadId],
+      waitSeconds: 5,
+    });
+    setTimeout(() => {
+      client.emit("notification", {
+        method: "turn/completed",
+        params: {
+          threadId: s2.threadId,
+          turn: { id: "turn_2", status: "completed", items: [] },
+        },
+      });
+    }, 15);
+    const multiRes = await multiWatchPromise;
+    assert.equal(multiRes.wokenThreadId, s2.threadId);
+    assert.equal(multiRes.wakeReason, "turn_completed");
+    assert.equal(multiRes.otherThreads.length, 1);
+    assert.equal(multiRes.otherThreads[0].threadId, s1.threadId);
+    assert.equal(svc.monitors.get(s1.threadId).waiters.size, 0, "Non-winning monitor must leak 0 waiters");
+
+    // Context compaction (thread/compact/start + reanchor inject_items + thread/compacted)
+    const compRes = await svc.compactSession({ threadId: s1.threadId, reanchor: true });
+    assert.equal(compRes.compacted, true);
+    assert.ok(client.requests.some((r) => r.method === "thread/compact/start"));
+    client.emit("notification", {
+      method: "thread/compacted",
+      params: { threadId: s1.threadId, turnId: "turn_1" },
+    });
+    assert.equal(svc.monitors.get(s1.threadId).compactionCount, 1);
+
+    // Adversarial Blind Review (structured outputSchema + parsed report + 1-click reject back to source thread)
+    const revStart = await svc.reviewSession({
+      threadId: s1.threadId,
+      target: "uncommittedChanges",
+      engine: "structured",
+      waitForResult: false,
+    });
+    const revMonitor = svc.monitors.get(revStart.reviewerThreadId);
+    assert.equal(revMonitor.sandbox, "read-only");
+    const revTurnStart = client.requests.find(
+      (r) => r.method === "turn/start" && r.params.threadId === revStart.reviewerThreadId,
+    );
+    assert.ok(revTurnStart.params.outputSchema?.properties?.blockingBugs);
+
+    // Simulate blind reviewer emitting structured JSON report and finishing
+    client.emit("notification", {
+      method: "item/completed",
+      params: {
+        threadId: revStart.reviewerThreadId,
+        turnId: revStart.turnId,
+        item: {
+          id: "rev_msg_1",
+          type: "agentMessage",
+          text: JSON.stringify({
+            verdict: "request_changes",
+            summary: "Found 1 blocking bug",
+            blockingBugs: [{ file: "src/button.css", line: 12, issue: "Low contrast", fix: "Use --fg-inv" }],
+            missingEdgeCases: [],
+            scopeViolations: [],
+          }),
+        },
+      },
+    });
+    client.emit("notification", {
+      method: "turn/completed",
+      params: {
+        threadId: revStart.reviewerThreadId,
+        turn: { id: revStart.turnId, status: "completed", items: [] },
+      },
+    });
+    const attachedReport = svc.monitors.get(s1.threadId).lastReviewReport;
+    assert.equal(attachedReport?.structured?.verdict, "request_changes");
+    assert.equal(attachedReport?.structured?.blockingBugs?.length, 1);
+
+    // 1-click sendReviewFeedback steers findings back to s1
+    const fbRes = await svc.sendReviewFeedback({ threadId: s1.threadId });
+    assert.equal(fbRes.steered, true);
+    assert.match(fbRes.message, /Low contrast/);
+
+    // Native review/start engine also works cleanly
+    const nativeRev = await svc.reviewSession({
+      threadId: s1.threadId,
+      target: "baseBranch",
+      baseBranch: "main",
+      engine: "native_review",
+    });
+    assert.ok(
+      client.requests.some(
+        (r) =>
+          r.method === "review/start" &&
+          r.params.threadId === nativeRev.reviewerThreadId &&
+          r.params.target.type === "baseBranch",
+      ),
+    );
+
+    // Incremental snapshot (lastDiffHash -> diffUnchanged: true) + 2s daemon list micro-cache
+    client.emit("notification", {
+      method: "turn/diff/updated",
+      params: {
+        threadId: s1.threadId,
+        turnId: fbRes.turnId,
+        diff: "diff --git a/a.js b/a.js\n+++ b/a.js\n+const ok = 1;\n",
+      },
+    });
+    const listBefore = listCalls;
+    const snap1 = await svc.getMonitorSnapshot({ threadId: s1.threadId });
+    assert.ok(snap1.selected.diff.includes("const ok = 1;"));
+    assert.ok(snap1.selected.diffHash);
+    assert.equal(listCalls, listBefore + 1);
+
+    const snap2 = await svc.getMonitorSnapshot({
+      threadId: s1.threadId,
+      lastDiffHash: snap1.selected.diffHash,
+    });
+    assert.equal(snap2.selected.diffUnchanged, true);
+    assert.equal(snap2.selected.diff, "");
+    assert.equal(listCalls, listBefore + 1, "2s micro-cache should avoid redundant daemon thread/list RPC");
   });
 });

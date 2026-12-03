@@ -1,7 +1,7 @@
 {
   "name": "codex-supervisor",
   "displayName": "Codex Supervisor",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "repository": "https://github.com/leonardHONG/fkpt",
   "logo": "assets/logo.svg",
   "description": "Direct and live-monitor local OpenAI Codex agents inside Antigravity over codex app-server JSON-RPC 2.0, with an embedded Codex Live panel, plan review, approval gating, interrupt-first steering, anomaly watchdog, and self-learning failure harness.",

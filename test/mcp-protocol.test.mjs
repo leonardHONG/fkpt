@@ -81,7 +81,7 @@ describe("MCP stdio server protocol", () => {
 
       const list = await mcp.rpc("tools/list");
       const toolsByName = new Map(list.result.tools.map((t) => [t.name, t]));
-      assert.equal(toolsByName.size, 15);
+      assert.equal(toolsByName.size, 18);
       for (const expected of [
         "codex_status",
         "codex_session_start",
@@ -91,6 +91,9 @@ describe("MCP stdio server protocol", () => {
         "codex_interrupt",
         "codex_respond",
         "codex_revert",
+        "codex_compact",
+        "codex_review",
+        "codex_worktree",
         "codex_inspect",
         "codex_session_close",
         "codex_harness_record",
@@ -122,8 +125,19 @@ describe("MCP stdio server protocol", () => {
       );
       const uiActions =
         toolsByName.get("codex_ui_action").inputSchema?.properties?.action?.enum || [];
-      assert.ok(uiActions.includes("create_session"), "Expected create_session UI action");
-      assert.ok(uiActions.includes("fork"), "Expected fork UI action");
+      for (const act of [
+        "create_session",
+        "fork",
+        "revert",
+        "compact",
+        "review",
+        "review_reject",
+        "worktree_merge",
+        "worktree_remove",
+        "harness_sync_agents",
+      ]) {
+        assert.ok(uiActions.includes(act), `Expected ${act} UI action`);
+      }
 
       // Verify MCP App UI resource list & read
       const resList = await mcp.rpc("resources/list");

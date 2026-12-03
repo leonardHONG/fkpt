@@ -1,15 +1,165 @@
+import fs from "node:fs";
 import path from "node:path";
 import { CodexAppServerClient, probeDaemonInfo } from "./codex-client.mjs";
 import {
+  captureWorkspaceSnapshot,
+  restoreWorkspaceSnapshot,
+} from "./git-snapshot.mjs";
+import {
   HarnessStore,
   buildCandidateLessonsFromSignals,
+  isLessonStale,
 } from "./harness.mjs";
 import {
   DEFAULT_AUTO_INTERRUPT_ANOMALIES,
   ThreadMonitor,
+  computeDiffHash,
   normalizeCommandSignature,
   parseUnifiedDiffStats,
 } from "./watchdog.mjs";
+import {
+  createWorktree,
+  inspectWorktreeDiff,
+  mergeWorktree,
+  removeWorktree,
+} from "./worktree.mjs";
+
+export const BLIND_REVIEW_OUTPUT_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: [
+    "verdict",
+    "summary",
+    "blockingBugs",
+    "missingEdgeCases",
+    "scopeViolations",
+  ],
+  properties: {
+    verdict: {
+      type: "string",
+      enum: ["approve", "request_changes", "needs_discussion"],
+    },
+    summary: { type: "string" },
+    blockingBugs: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["file", "issue", "fix"],
+        properties: {
+          file: { type: "string" },
+          line: { type: ["integer", "null"] },
+          issue: { type: "string" },
+          fix: { type: "string" },
+        },
+      },
+    },
+    missingEdgeCases: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["area", "detail"],
+        properties: {
+          area: { type: "string" },
+          detail: { type: "string" },
+        },
+      },
+    },
+    scopeViolations: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["file", "reason"],
+        properties: {
+          file: { type: "string" },
+          reason: { type: "string" },
+        },
+      },
+    },
+  },
+};
+
+export function buildTurnInputItems({ prompt, images = [], mentions = [], cwd = null } = {}) {
+  const input = [{ type: "text", text: String(prompt || "") }];
+
+  if (Array.isArray(images)) {
+    for (const img of images) {
+      if (!img) continue;
+      if (typeof img === "string" && img.trim()) {
+        const resolved = path.isAbsolute(img.trim())
+          ? img.trim()
+          : path.resolve(cwd || process.cwd(), img.trim());
+        input.push({ type: "localImage", path: resolved });
+      } else if (typeof img === "object" && img.path) {
+        const resolved = path.isAbsolute(String(img.path).trim())
+          ? String(img.path).trim()
+          : path.resolve(cwd || process.cwd(), String(img.path).trim());
+        input.push({
+          type: "localImage",
+          path: resolved,
+          ...(img.detail ? { detail: img.detail } : {}),
+        });
+      }
+    }
+  }
+
+  if (Array.isArray(mentions)) {
+    for (const m of mentions) {
+      if (!m) continue;
+      if (typeof m === "string" && m.trim()) {
+        const raw = m.trim();
+        const resolved = path.isAbsolute(raw)
+          ? raw
+          : path.resolve(cwd || process.cwd(), raw);
+        input.push({
+          type: "mention",
+          name: path.basename(resolved),
+          path: resolved,
+        });
+      } else if (typeof m === "object" && m.path) {
+        const raw = String(m.path).trim();
+        const resolved = path.isAbsolute(raw)
+          ? raw
+          : path.resolve(cwd || process.cwd(), raw);
+        input.push({
+          type: "mention",
+          name: m.name ? String(m.name).trim() : path.basename(resolved),
+          path: resolved,
+        });
+      }
+    }
+  }
+
+  return input;
+}
+
+export function tryParseStructuredReview(text) {
+  if (!text || typeof text !== "string") return null;
+  const trimmed = text.trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : trimmed;
+  try {
+    const parsed = JSON.parse(candidate);
+    if (parsed && typeof parsed === "object" && typeof parsed.verdict === "string") {
+      return {
+        verdict: parsed.verdict,
+        summary: String(parsed.summary || ""),
+        blockingBugs: Array.isArray(parsed.blockingBugs) ? parsed.blockingBugs : [],
+        missingEdgeCases: Array.isArray(parsed.missingEdgeCases)
+          ? parsed.missingEdgeCases
+          : [],
+        scopeViolations: Array.isArray(parsed.scopeViolations)
+          ? parsed.scopeViolations
+          : [],
+      };
+    }
+  } catch {
+    // Non-JSON free-form review text
+  }
+  return null;
+}
 
 export const ASK_SUPERVISOR_TOOL_SPEC = {
   type: "function",
@@ -132,8 +282,112 @@ export class SupervisorService {
     this.writerLockedThreads = new Set(); // threadIds known to be locked by another writer (e.g. Codex Desktop)
     this.requestCounter = 1;
     this.requestIndex = new Map(); // requestId -> threadId
+    this.daemonListCacheTtlMs =
+      options.daemonListCacheTtlMs !== undefined
+        ? Number(options.daemonListCacheTtlMs)
+        : 2000;
+    this._daemonListCache = {
+      expiresAt: 0,
+      limit: 0,
+      loadedIds: new Set(),
+      daemonThreadsRaw: [],
+    };
+    this.runtimeStatePath =
+      options.runtimeStatePath === null
+        ? null
+        : options.runtimeStatePath ||
+          (process.env.CODEX_SUPERVISOR_RUNTIME_STATE
+            ? path.resolve(process.env.CODEX_SUPERVISOR_RUNTIME_STATE)
+            : path.join(path.dirname(this.harness.globalPath), "runtime-state.json"));
 
     this._bindClientEvents();
+  }
+
+  _invalidateDaemonListCache() {
+    this._daemonListCache.expiresAt = 0;
+  }
+
+  _persistRuntimeState() {
+    if (!this.runtimeStatePath) return;
+    try {
+      const dir = path.dirname(this.runtimeStatePath);
+      fs.mkdirSync(dir, { recursive: true });
+      const sessions = [...this.monitors.values()].map((m) => ({
+        threadId: m.threadId,
+        name: m.name || null,
+        cwd: m.cwd,
+        repoRoot: m.worktreeInfo?.repoRoot || null,
+        turnStatus: m.turnStatus,
+        pendingCount: m.pendingRequests.size,
+        failureSignalCount: m.failureSignals.length,
+        suggestRecordLesson:
+          m.turnStatus !== "inProgress" && m.failureSignals.length > 0,
+        updatedAt: m.lastActivityAt || m.createdAt,
+      }));
+      const payload = {
+        pid: process.pid,
+        updatedAt: Date.now(),
+        sessions,
+      };
+      const tmp = `${this.runtimeStatePath}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + "\n", "utf8");
+      fs.renameSync(tmp, this.runtimeStatePath);
+    } catch {
+      // Non-fatal: runtime-state persistence must never break MCP operations
+    }
+  }
+
+  _handleHarnessGuardHit({ lessonId, cwd }) {
+    try {
+      this.harness.recordGuardHit({ lessonId, cwd });
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  _handleMonitorTurnCompleted({ threadId, status }) {
+    this._invalidateDaemonListCache();
+    this._persistRuntimeState();
+    const monitor = this.monitors.get(threadId);
+    if (!monitor) return;
+
+    // 1. If this was a blind-review thread, attach parsed report onto the source thread!
+    if (monitor.reviewSourceThreadId) {
+      const sourceMonitor = this.monitors.get(monitor.reviewSourceThreadId);
+      const latestText =
+        monitor.agentMessages[monitor.agentMessages.length - 1]?.text ||
+        monitor.currentAgentMessage ||
+        "";
+      const parsed = tryParseStructuredReview(latestText);
+      const report = {
+        reviewerThreadId: threadId,
+        sourceThreadId: monitor.reviewSourceThreadId,
+        status,
+        completedAt: Date.now(),
+        structured: parsed,
+        rawText: latestText.slice(0, 12000),
+      };
+      monitor.lastReviewReport = report;
+      if (sourceMonitor) {
+        sourceMonitor.lastReviewReport = report;
+        sourceMonitor.recordEvent("blind_review_completed", {
+          reviewerThreadId: threadId,
+          verdict: parsed?.verdict || status,
+          blockingBugCount: parsed?.blockingBugs?.length || 0,
+        });
+      }
+    }
+
+    // 2. Optional autoCompact at turn boundary when context >= 85%
+    if (
+      monitor.autoCompact &&
+      status === "completed" &&
+      (monitor.tokenUsage?.fillPercent || 0) >= 85
+    ) {
+      this.compactSession({ threadId, reanchor: true }).catch(() => {
+        // Non-fatal
+      });
+    }
   }
 
   _bindClientEvents() {
@@ -249,35 +503,55 @@ export class SupervisorService {
     const allowedPaths = Array.isArray(args.allowedPaths)
       ? args.allowedPaths.filter(Boolean)
       : [];
-    const enableAskSupervisor = args.enableAskSupervisor ?? true;
+    const attached = Boolean(args.threadId);
+    // Quick Win: Only advertise ask_supervisor when dynamicTools are actually registered (thread/start only)
+    const effectiveAskSupervisor = !attached && (args.enableAskSupervisor ?? true);
     const useHarness = args.useHarness ?? true;
-    const cwd = args.cwd ? path.resolve(args.cwd) : process.cwd();
+    const autoCompact = Boolean(args.autoCompact);
+    let cwd = args.cwd ? path.resolve(args.cwd) : process.cwd();
+    let worktreeInfo = null;
+
+    if (!attached && args.worktree) {
+      worktreeInfo = await createWorktree({
+        repoCwd: cwd,
+        slug: args.worktreeSlug || null,
+        name: args.name || null,
+        baseRef: args.baseRef || "HEAD",
+      });
+      cwd = worktreeInfo.worktreePath;
+    }
 
     const compiledHarness = useHarness
-      ? this.harness.compileForSession(cwd, {
+      ? this.harness.compileForSession(worktreeInfo?.repoRoot || cwd, {
           maxRules: args.harnessMaxRules ?? 15,
           maxChars: args.harnessMaxChars ?? 2400,
+          allowedPaths,
+          prompt: args.initialPrompt || args.prompt || args.extraInstructions || "",
+          tags: args.tags || [],
         })
       : {
           selectedLessons: [],
           promptBlock: "",
-          runtimeGuards: { commandGuards: [], forbidPathGuards: [] },
+          runtimeGuards: {
+            commandGuards: [],
+            forbidPathGuards: [],
+            forbidDiffGuards: [],
+          },
+          routing: { stackTags: [], routedByContext: false },
           paths: { globalHarnessPath: this.harness.globalPath, projectHarnessPath: null },
         };
 
     const developerInstructions = buildSupervisorDeveloperInstructions({
       mode,
       allowedPaths,
-      enableAskSupervisor,
+      enableAskSupervisor: effectiveAskSupervisor,
       harnessPromptBlock: compiledHarness.promptBlock,
       extraInstructions: args.extraInstructions || "",
     });
 
     let threadResp;
-    let attached = false;
 
     if (args.threadId) {
-      attached = true;
       const resumeParams = {
         threadId: args.threadId,
         cwd: args.cwd ? cwd : null,
@@ -302,7 +576,7 @@ export class SupervisorService {
         sandbox,
         approvalPolicy,
         developerInstructions,
-        dynamicTools: enableAskSupervisor ? [ASK_SUPERVISOR_TOOL_SPEC] : null,
+        dynamicTools: effectiveAskSupervisor ? [ASK_SUPERVISOR_TOOL_SPEC] : null,
         ephemeral: args.ephemeral ?? false,
         threadSource: args.threadSource ?? "user",
         sessionStartSource: args.sessionStartSource ?? "startup",
@@ -318,11 +592,17 @@ export class SupervisorService {
       throw new Error("codex app-server did not return a thread.id");
     }
 
-    if (args.name) {
+    const finalName =
+      args.name ||
+      (worktreeInfo ? `wt:${worktreeInfo.slug}` : null) ||
+      thread.name ||
+      null;
+
+    if (args.name || worktreeInfo) {
       try {
         await this.client.request("thread/name/set", {
           threadId,
-          name: String(args.name),
+          name: String(finalName),
         });
       } catch {
         // Non-fatal if thread naming fails
@@ -334,7 +614,7 @@ export class SupervisorService {
 
     const monitor = new ThreadMonitor({
       threadId,
-      name: args.name || thread.name || null,
+      name: finalName,
       cwd: resolvedCwd,
       model: resolvedModel,
       sandbox,
@@ -348,14 +628,26 @@ export class SupervisorService {
       harnessGuards: compiledHarness.runtimeGuards,
       injectedLessonIds: compiledHarness.selectedLessons.map((l) => l.id),
       autoInterruptOn: args.autoInterruptOn,
+      askSupervisorEnabled: effectiveAskSupervisor,
+      autoCompact,
+      worktreeInfo,
+      reviewSourceThreadId: args.reviewSourceThreadId || null,
       onAutoInterrupt: ({ threadId: tid, turnId: activeTid }) => {
         this._fireAutoInterrupt(tid, activeTid);
+      },
+      onHarnessGuardHit: (info) => this._handleHarnessGuardHit(info),
+      onTurnCompleted: (info) => this._handleMonitorTurnCompleted(info),
+      onStateChange: () => {
+        this._invalidateDaemonListCache();
+        this._persistRuntimeState();
       },
     });
     monitor.originator = thread.originator || (attached ? null : "codex-supervisor");
     monitor.forkedFromId = thread.forkedFromId || null;
     this.monitors.set(threadId, monitor);
     this.writerLockedThreads.delete(threadId);
+    this._invalidateDaemonListCache();
+    this._persistRuntimeState();
 
     // When attaching to an existing daemon thread, hydrate any currently running turn
     // so turnStatus, activeTurnId, and active commandExecution are known immediately.
@@ -406,13 +698,17 @@ export class SupervisorService {
       activeTurnId: monitor.activeTurnId,
       allowedPaths,
       autoInterruptOn: [...monitor.autoInterruptOn],
-      askSupervisorEnabled: enableAskSupervisor && !attached,
+      askSupervisorEnabled: effectiveAskSupervisor,
+      autoCompact,
+      worktree: worktreeInfo,
       harnessApplied: {
         enabled: useHarness,
         lessonCount: compiledHarness.selectedLessons.length,
         injectedLessonIds: compiledHarness.selectedLessons.map((l) => l.id),
         commandGuardCount: compiledHarness.runtimeGuards.commandGuards.length,
         forbidPathGuardCount: compiledHarness.runtimeGuards.forbidPathGuards.length,
+        forbidDiffGuardCount: compiledHarness.runtimeGuards.forbidDiffGuards?.length || 0,
+        routing: compiledHarness.routing || null,
         ...compiledHarness.paths,
       },
       transport: this.client.getConnectionInfo().activeTransport,
@@ -421,8 +717,10 @@ export class SupervisorService {
         attachThread: `codex resume ${threadId}`,
       },
       note: attached
-        ? "Attached to existing daemon thread. Note: dynamicTools only apply to newly created threads."
-        : "Session started on shared codex app-server with auto-loaded failure harness. Use codex_dispatch to send a task, then codex_watch to supervise.",
+        ? "Attached to existing daemon thread (ask_supervisor instructions omitted because dynamicTools only apply to new threads)."
+        : worktreeInfo
+          ? `Session started in isolated git worktree ${worktreeInfo.worktreePath} (branch ${worktreeInfo.branch}).`
+          : "Session started on shared codex app-server with auto-loaded failure harness. Use codex_dispatch to send a task, then codex_watch to supervise.",
     };
   }
 
@@ -439,18 +737,43 @@ export class SupervisorService {
       monitor.mode = args.mode;
     }
 
+    const targetCwd = args.cwd ? path.resolve(args.cwd) : monitor.cwd;
+
+    // Zero-intrusion pre-turn git tree snapshot for atomic file + conversation rollback
+    let snapshot = null;
+    if (args.snapshot !== false) {
+      snapshot = await captureWorkspaceSnapshot(targetCwd);
+    }
+
+    const input = buildTurnInputItems({
+      prompt,
+      images: args.images,
+      mentions: args.mentions,
+      cwd: targetCwd,
+    });
+
     const turnParams = {
       threadId,
-      input: [{ type: "text", text: String(prompt) }],
-      cwd: args.cwd ? path.resolve(args.cwd) : monitor.cwd,
+      input,
+      cwd: targetCwd,
       model: args.model || null,
       effort: args.effort || null,
     };
+    if (args.outputSchema && typeof args.outputSchema === "object") {
+      turnParams.outputSchema = args.outputSchema;
+    }
 
     const resp = await this.client.request("turn/start", turnParams);
     const turnId = resp?.turn?.id || null;
     if (turnId) {
       monitor.resetTurnTelemetry(turnId);
+      if (snapshot?.available) {
+        monitor.turnSnapshots.set(turnId, snapshot);
+        if (monitor.turnSnapshots.size > 12) {
+          const oldestKey = monitor.turnSnapshots.keys().next().value;
+          monitor.turnSnapshots.delete(oldestKey);
+        }
+      }
     } else {
       monitor.turnStatus = "inProgress";
       monitor.turnStartedAt = Date.now();
@@ -459,7 +782,11 @@ export class SupervisorService {
     monitor.recordEvent("dispatched", {
       turnId,
       promptPreview: String(prompt).slice(0, 200),
+      attachmentCount: Math.max(0, input.length - 1),
+      snapshotTree: snapshot?.available ? snapshot.treeSha.slice(0, 10) : null,
     });
+    this._invalidateDaemonListCache();
+    this._persistRuntimeState();
 
     return {
       threadId,
@@ -468,13 +795,89 @@ export class SupervisorService {
       mode: monitor.mode,
       heartbeatSec: monitor.heartbeatSec,
       stallSec: monitor.stallSec,
+      attachments: {
+        images: input.filter((i) => i.type === "localImage").length,
+        mentions: input.filter((i) => i.type === "mention").length,
+      },
+      snapshotCaptured: Boolean(snapshot?.available),
+      snapshotTree: snapshot?.available ? snapshot.treeSha : null,
       nextStep: `Call codex_watch(threadId="${threadId}") to wait quietly until plan_ready, approvals, anomalies/stalls, completion, or ${monitor.heartbeatSec}s quiet heartbeat.`,
     };
   }
 
   async watch(args = {}) {
-    const { threadId, waitSeconds, wakeOn } = args;
-    if (!threadId) throw new Error("threadId is required");
+    const { threadId, threadIds, waitSeconds, wakeOn } = args;
+
+    // Multiplexed multi-thread watch: 1 architect supervising N Codex workers in parallel!
+    if (Array.isArray(threadIds) && threadIds.length > 0) {
+      const uniqueIds = [...new Set(threadIds.filter(Boolean))];
+      if (uniqueIds.length === 0) {
+        throw new Error("threadIds must contain at least one valid threadId");
+      }
+      if (uniqueIds.length === 1) {
+        const singleMonitor = this._getMonitorOrThrow(uniqueIds[0]);
+        const digest = await singleMonitor.watch({ waitSeconds, wakeOn });
+        return {
+          ...digest,
+          wokenThreadId: uniqueIds[0],
+          watchedThreadIds: uniqueIds,
+          otherThreads: [],
+        };
+      }
+
+      const monitors = uniqueIds.map((id) => this._getMonitorOrThrow(id));
+      const wakeSet =
+        Array.isArray(wakeOn) && wakeOn.length > 0 ? new Set(wakeOn) : null;
+
+      // Check for any immediately actionable monitor before setting up parallel waiters
+      const readyMonitor = monitors.find((m) => {
+        if (m.pendingRequests.size > 0) return true;
+        if (m.unackedTriggers.some((t) => !wakeSet || wakeSet.has(t.reason))) {
+          return true;
+        }
+        return false;
+      });
+
+      let winnerDigest;
+      if (readyMonitor) {
+        winnerDigest = await readyMonitor.watch({ waitSeconds, wakeOn });
+      } else {
+        const activeMonitors = monitors.filter((m) => m.turnStatus === "inProgress");
+        if (activeMonitors.length === 0) {
+          winnerDigest = await monitors[0].watch({ waitSeconds, wakeOn });
+        } else {
+          const controller = new AbortController();
+          try {
+            winnerDigest = await Promise.race(
+              activeMonitors.map((m) =>
+                m.watch({ waitSeconds, wakeOn, signal: controller.signal }).then((res) => {
+                  if (!res?.aborted) {
+                    controller.abort();
+                  }
+                  return res;
+                }),
+              ),
+            );
+          } finally {
+            controller.abort();
+          }
+        }
+      }
+
+      const wokenThreadId = winnerDigest.threadId;
+      const otherThreads = monitors
+        .filter((m) => m.threadId !== wokenThreadId)
+        .map((m) => m.getBriefSummary());
+
+      return {
+        ...winnerDigest,
+        wokenThreadId,
+        watchedThreadIds: uniqueIds,
+        otherThreads,
+      };
+    }
+
+    if (!threadId) throw new Error("threadId (or threadIds) is required");
     const monitor = this._getMonitorOrThrow(threadId);
     return monitor.watch({ waitSeconds, wakeOn });
   }
@@ -527,10 +930,17 @@ export class SupervisorService {
         );
       }
 
+      const steerInput = buildTurnInputItems({
+        prompt: message,
+        images: args.images,
+        mentions: args.mentions,
+        cwd: monitor.cwd,
+      });
+
       const resp = await this.client.request("turn/steer", {
         threadId,
         expectedTurnId,
-        input: [{ type: "text", text: String(message) }],
+        input: steerInput,
       });
 
       monitor.recordEvent("supervisor_steered_queued", {
@@ -602,6 +1012,8 @@ export class SupervisorService {
     const dispatched = await this.dispatch({
       threadId,
       prompt: String(message),
+      images: args.images,
+      mentions: args.mentions,
     });
 
     return {
@@ -849,7 +1261,12 @@ export class SupervisorService {
   }
 
   async revert(args = {}) {
-    const { threadId, beforeTurnId, fork = false } = args;
+    const {
+      threadId,
+      beforeTurnId,
+      fork = false,
+      restoreFiles = false,
+    } = args;
     if (!threadId) throw new Error("threadId is required");
     const monitor = this._getMonitorOrThrow(threadId);
 
@@ -858,39 +1275,13 @@ export class SupervisorService {
     }
 
     if (fork) {
-      const forkResp = await this.client.request("thread/fork", {
+      return this.forkSession({
         threadId,
+        mode: monitor.mode,
+        sandbox: monitor.sandbox,
         cwd: monitor.cwd,
         model: monitor.model,
-        sandbox: monitor.sandbox,
       });
-      const forkedId = forkResp?.thread?.id;
-      if (forkedId) {
-        const forkedMonitor = new ThreadMonitor({
-          threadId: forkedId,
-          name: monitor.name ? `${monitor.name} (fork)` : null,
-          cwd: monitor.cwd,
-          model: monitor.model,
-          sandbox: monitor.sandbox,
-          mode: monitor.mode,
-          heartbeatSec: monitor.heartbeatSec,
-          allowedPaths: [...monitor.allowedPaths],
-          maxDiffLines: monitor.maxDiffLines,
-          maxConsecutiveCmdFailures: monitor.maxConsecutiveCmdFailures,
-          harnessGuards: monitor.harnessGuards,
-          injectedLessonIds: [...monitor.injectedLessonIds],
-          autoInterruptOn: [...monitor.autoInterruptOn],
-          onAutoInterrupt: ({ threadId: tid, turnId: activeTid }) => {
-            this._fireAutoInterrupt(tid, activeTid);
-          },
-        });
-        this.monitors.set(forkedId, forkedMonitor);
-      }
-      return {
-        originalThreadId: threadId,
-        forkedThreadId: forkedId,
-        note: "Forked thread created and attached to supervisor.",
-      };
     }
 
     const targetBeforeTurnId =
@@ -910,23 +1301,369 @@ export class SupervisorService {
       beforeTurnId: targetBeforeTurnId,
     });
 
+    let filesRestored = null;
+    if (restoreFiles) {
+      const snap =
+        monitor.turnSnapshots.get(targetBeforeTurnId) ||
+        [...monitor.turnSnapshots.values()].pop() ||
+        null;
+      if (!snap?.available) {
+        filesRestored = {
+          restored: false,
+          reason: `No pre-turn git snapshot recorded for turn ${targetBeforeTurnId}. Conversation was reverted, but disk files were left untouched.`,
+        };
+      } else {
+        filesRestored = await restoreWorkspaceSnapshot(snap);
+        monitor.diffText = "";
+        monitor.diffHash = "";
+        monitor.diffStats = {
+          files: [],
+          addedLines: 0,
+          removedLines: 0,
+          totalChangedLines: 0,
+        };
+        monitor.recordEvent("workspace_snapshot_restored", {
+          turnId: targetBeforeTurnId,
+          treeSha: snap.treeSha.slice(0, 10),
+          removedNewFiles: filesRestored.removedNewFiles.length,
+        });
+      }
+    }
+
     monitor.turnStatus = "idle";
     monitor.activeTurnId = null;
     monitor.recordEvent("supervisor_reverted", {
       beforeTurnId: targetBeforeTurnId,
+      restoreFiles: Boolean(restoreFiles),
     });
     monitor.recordFailureSignal("supervisor_reverted", {
       beforeTurnId: targetBeforeTurnId,
       reason: args.reason || "Supervisor reverted bad turn",
     });
+    this._invalidateDaemonListCache();
+    this._persistRuntimeState();
 
     return {
       threadId,
       revertedBeforeTurnId: targetBeforeTurnId,
       result: revertResp,
-      warning:
-        "thread/revert rolls back Codex's persisted conversation history only — it does NOT revert local filesystem edits. Run git checkout/restore if you also want to discard file changes.",
+      filesRestored,
+      warning: restoreFiles
+        ? filesRestored?.restored
+          ? "Atomic rollback complete: both conversation history and local workspace files were restored to pre-turn state."
+          : filesRestored?.reason
+        : "thread/revert rolled back Codex conversation history only — pass restoreFiles=true to also restore local workspace files from the pre-turn git snapshot.",
     };
+  }
+
+  /**
+   * Compact thread context in-place via native `thread/compact/start`, optionally
+   * re-anchoring active plan, allowedPaths, and top Harness guardrails via `thread/inject_items`.
+   */
+  async compactSession(args = {}) {
+    const { threadId, reanchor = true } = args;
+    if (!threadId) throw new Error("threadId is required");
+    await this.client.ensureConnected();
+
+    const monitor = this.monitors.get(threadId) || null;
+    const compactResp = await this.client.request("thread/compact/start", {
+      threadId,
+    });
+
+    let reanchored = false;
+    if (reanchor && monitor) {
+      const anchorLines = [
+        "[Supervisor Context Re-Anchor after Compaction]",
+      ];
+      if (monitor.allowedPaths?.length > 0) {
+        anchorLines.push(`Allowed edit scope: ${monitor.allowedPaths.join(", ")}`);
+      }
+      if (monitor.plan?.explanation || monitor.plan?.steps?.length) {
+        anchorLines.push(
+          `Active plan: ${monitor.plan.explanation || ""} ${monitor.plan.steps.map((s) => `[${s.status}] ${s.step}`).join("; ")}`.trim(),
+        );
+      }
+      const compiled = this.harness.compileForSession(
+        monitor.worktreeInfo?.repoRoot || monitor.cwd,
+        { maxRules: 8, maxChars: 1200, allowedPaths: monitor.allowedPaths },
+      );
+      if (compiled.promptBlock) {
+        anchorLines.push(compiled.promptBlock);
+      }
+      if (anchorLines.length > 1) {
+        try {
+          await this.client.request("thread/inject_items", {
+            threadId,
+            items: [
+              {
+                type: "message",
+                role: "developer",
+                content: [{ type: "input_text", text: anchorLines.join("\n") }],
+              },
+            ],
+          });
+          reanchored = true;
+        } catch {
+          // Graceful fallback if daemon rejects item shape or thread is busy
+        }
+      }
+      monitor.contextPressureAlerted = false;
+      monitor.recordEvent("context_compact_requested", { reanchored });
+    }
+
+    return {
+      threadId,
+      compacted: true,
+      reanchored,
+      result: compactResp,
+    };
+  }
+
+  /**
+   * Spawn a clean, unbiased read-only Reviewer thread to audit changes with structured
+   * JSON `outputSchema` (default) or native `review/start`.
+   */
+  async reviewSession(args = {}) {
+    await this.client.ensureConnected();
+
+    const sourceThreadId = args.threadId || null;
+    const sourceMonitor = sourceThreadId ? this.monitors.get(sourceThreadId) || null : null;
+    let cwd = args.cwd ? path.resolve(args.cwd) : sourceMonitor?.cwd || null;
+    let sourceName = sourceMonitor?.name || null;
+
+    if (!cwd && sourceThreadId) {
+      const readRes = await this.client
+        .request("thread/read", { threadId: sourceThreadId, includeTurns: false })
+        .catch(() => null);
+      cwd = readRes?.thread?.cwd || process.cwd();
+      sourceName = sourceName || readRes?.thread?.name || null;
+    }
+    cwd = path.resolve(cwd || process.cwd());
+
+    const targetType = args.target || "uncommittedChanges";
+    const engine = args.engine || (args.structured === false ? "native_review" : "structured");
+    const allowedPaths = Array.isArray(args.allowedPaths)
+      ? args.allowedPaths
+      : sourceMonitor?.allowedPaths || [];
+
+    const reviewerName = `🔍 Blind Review${sourceName ? `: ${sourceName}` : ""}`;
+    const reviewerSession = await this.startSession({
+      cwd,
+      name: reviewerName,
+      model: args.model || undefined,
+      sandbox: "read-only",
+      mode: "autonomous",
+      approvalPolicy: "never",
+      enableAskSupervisor: false,
+      useHarness: false,
+      reviewSourceThreadId: sourceThreadId,
+      extraInstructions:
+        "You are an independent, skeptical senior code reviewer in a read-only sandbox. Do NOT trust implementation assumptions. Inspect the actual diff and code carefully, report only concrete blocking bugs, missing edge cases, and scope violations.",
+    });
+
+    const reviewerThreadId = reviewerSession.threadId;
+    const reviewerMonitor = this.monitors.get(reviewerThreadId);
+    let turnId = null;
+
+    if (engine === "native_review") {
+      let targetObj;
+      if (targetType === "baseBranch") {
+        targetObj = { type: "baseBranch", branch: args.baseBranch || "main" };
+      } else if (targetType === "commit") {
+        if (!args.commitSha) throw new Error("commitSha is required for target='commit'");
+        targetObj = { type: "commit", sha: args.commitSha, title: args.commitTitle || null };
+      } else if (targetType === "custom") {
+        targetObj = {
+          type: "custom",
+          instructions:
+            args.customInstructions || "Review all recent changes for bugs and edge cases.",
+        };
+      } else {
+        targetObj = { type: "uncommittedChanges" };
+      }
+
+      const revResp = await this.client.request("review/start", {
+        threadId: reviewerThreadId,
+        delivery: "inline",
+        target: targetObj,
+      });
+      turnId = revResp?.turn?.id || null;
+      if (turnId && reviewerMonitor) {
+        reviewerMonitor.resetTurnTelemetry(turnId);
+      }
+    } else {
+      const scopeHint =
+        allowedPaths.length > 0
+          ? `Allowed edit scope for this task: ${allowedPaths.join(", ")}. Flag any edits outside these paths in scopeViolations.`
+          : "Flag any unrelated refactors, debug leftovers, or accidental edits in scopeViolations.";
+      let targetDesc;
+      if (targetType === "baseBranch") {
+        targetDesc = `Inspect git diff against base branch "${args.baseBranch || "main"}" (e.g., \`git diff ${args.baseBranch || "main"}...HEAD\` plus working tree changes).`;
+      } else if (targetType === "commit") {
+        targetDesc = `Inspect commit "${args.commitSha}" (e.g., \`git show ${args.commitSha}\`).`;
+      } else if (targetType === "custom") {
+        targetDesc = String(args.customInstructions || "Inspect the workspace changes.");
+      } else {
+        targetDesc = "Inspect all uncommitted changes (`git status` and `git diff`, plus any newly added untracked files).";
+      }
+
+      const reviewPrompt = [
+        "Perform an independent blind code review.",
+        targetDesc,
+        scopeHint,
+        args.customInstructions && targetType !== "custom"
+          ? `Additional focus: ${args.customInstructions}`
+          : "",
+        "Return ONLY valid JSON conforming strictly to the provided outputSchema.",
+      ]
+        .filter(Boolean)
+        .join("\n");
+
+      const dispatched = await this.dispatch({
+        threadId: reviewerThreadId,
+        prompt: reviewPrompt,
+        cwd,
+        outputSchema: BLIND_REVIEW_OUTPUT_SCHEMA,
+        snapshot: false,
+      });
+      turnId = dispatched.turnId;
+    }
+
+    if (sourceMonitor) {
+      sourceMonitor.recordEvent("blind_review_started", {
+        reviewerThreadId,
+        engine,
+        targetType,
+      });
+    }
+
+    const waitForResult = args.waitForResult ?? false;
+    let report = null;
+    if (waitForResult && reviewerMonitor) {
+      const waitSeconds = Math.max(5, Math.min(300, Number(args.waitSeconds) || 120));
+      await reviewerMonitor.watch({
+        waitSeconds,
+        wakeOn: ["turn_completed", "turn_failed", "turn_interrupted", "error"],
+      });
+      report = reviewerMonitor.lastReviewReport || {
+        reviewerThreadId,
+        sourceThreadId,
+        status: reviewerMonitor.turnStatus,
+        structured: tryParseStructuredReview(
+          reviewerMonitor.agentMessages[reviewerMonitor.agentMessages.length - 1]?.text || "",
+        ),
+        rawText:
+          reviewerMonitor.agentMessages[reviewerMonitor.agentMessages.length - 1]?.text || "",
+      };
+    }
+
+    return {
+      sourceThreadId,
+      reviewerThreadId,
+      turnId,
+      engine,
+      target: targetType,
+      cwd,
+      status: reviewerMonitor?.turnStatus || "inProgress",
+      report,
+      nextStep: waitForResult
+        ? "Review finished. Inspect `report` and send blocking findings back to the original thread if needed."
+        : `Blind review running in read-only thread ${reviewerThreadId}. Call codex_watch(threadId="${reviewerThreadId}") or watch live in Codex Live.`,
+    };
+  }
+
+  async sendReviewFeedback(args = {}) {
+    const { threadId, customNote = "" } = args;
+    if (!threadId) throw new Error("threadId is required");
+    const monitor = this._getMonitorOrThrow(threadId);
+    const report = monitor.lastReviewReport;
+    if (!report) {
+      throw new Error(`No blind review report found for thread ${threadId}.`);
+    }
+
+    const lines = ["Independent blind code review found issues to fix:"];
+    const s = report.structured;
+    if (s) {
+      if (s.summary) lines.push(`Summary: ${s.summary}`);
+      if (s.blockingBugs?.length) {
+        lines.push("Blocking bugs:");
+        for (const b of s.blockingBugs) {
+          lines.push(`- ${b.file}${b.line ? `:${b.line}` : ""}: ${b.issue} -> Fix: ${b.fix}`);
+        }
+      }
+      if (s.missingEdgeCases?.length) {
+        lines.push("Missing edge cases:");
+        for (const e of s.missingEdgeCases) {
+          lines.push(`- ${e.area}: ${e.detail}`);
+        }
+      }
+      if (s.scopeViolations?.length) {
+        lines.push("Scope violations:");
+        for (const v of s.scopeViolations) {
+          lines.push(`- ${v.file}: ${v.reason}`);
+        }
+      }
+    } else if (report.rawText) {
+      lines.push(report.rawText.slice(0, 3000));
+    }
+    if (customNote && String(customNote).trim()) {
+      lines.push(`Supervisor note: ${String(customNote).trim()}`);
+    }
+    lines.push("Fix these issues directly and re-run verification tests.");
+
+    return this.steer({
+      threadId,
+      message: lines.join("\n"),
+      strategy: "interrupt",
+    });
+  }
+
+  async manageWorktree(args = {}) {
+    const { threadId, action = "diff" } = args;
+    if (!threadId) throw new Error("threadId is required");
+    const monitor = this._getMonitorOrThrow(threadId);
+    const wt = monitor.worktreeInfo;
+    if (!wt) {
+      throw new Error(`Thread ${threadId} was not started with worktree isolation.`);
+    }
+
+    if (action === "diff") {
+      return inspectWorktreeDiff({
+        worktreePath: wt.worktreePath,
+        baseSha: wt.baseSha,
+        baseRef: wt.baseRef,
+      });
+    }
+
+    if (action === "merge") {
+      const res = await mergeWorktree({
+        repoRoot: wt.repoRoot,
+        worktreePath: wt.worktreePath,
+        branch: wt.branch,
+        commitMessage: args.commitMessage || null,
+        autoCommitDirty: args.autoCommitDirty ?? true,
+        cleanup: args.cleanup ?? true,
+      });
+      if (res.merged && res.cleanedUp) {
+        monitor.worktreeInfo = { ...wt, merged: true, cleanedUp: true };
+      }
+      monitor.recordEvent("worktree_merged", res);
+      return res;
+    }
+
+    if (action === "remove") {
+      const res = await removeWorktree({
+        repoRoot: wt.repoRoot,
+        worktreePath: wt.worktreePath,
+        branch: wt.branch,
+        force: args.force ?? true,
+      });
+      monitor.worktreeInfo = { ...wt, cleanedUp: true };
+      monitor.recordEvent("worktree_removed", res);
+      return res;
+    }
+
+    throw new Error(`Unsupported worktree action "${action}". Expected diff, merge, or remove.`);
   }
 
   async inspect(args = {}) {
@@ -953,7 +1690,12 @@ export class SupervisorService {
   }
 
   async closeSession(args = {}) {
-    const { threadId, interruptIfRunning = false, archive = false } = args;
+    const {
+      threadId,
+      interruptIfRunning = false,
+      archive = false,
+      removeWorktree: shouldRemoveWorktree = false,
+    } = args;
     if (!threadId) throw new Error("threadId is required");
     const monitor = this.monitors.get(threadId);
 
@@ -965,6 +1707,16 @@ export class SupervisorService {
       await this.client.request("thread/archive", { threadId });
     }
 
+    let worktreeRemoved = null;
+    if (shouldRemoveWorktree && monitor?.worktreeInfo && !monitor.worktreeInfo.cleanedUp) {
+      worktreeRemoved = await removeWorktree({
+        repoRoot: monitor.worktreeInfo.repoRoot,
+        worktreePath: monitor.worktreeInfo.worktreePath,
+        branch: monitor.worktreeInfo.branch,
+        force: true,
+      }).catch((err) => ({ removed: false, error: err?.message || String(err) }));
+    }
+
     if (monitor) {
       for (const reqKey of monitor.pendingRequests.keys()) {
         this.requestIndex.delete(reqKey);
@@ -972,29 +1724,38 @@ export class SupervisorService {
       this.monitors.delete(threadId);
     }
 
+    this._invalidateDaemonListCache();
+    this._persistRuntimeState();
+
     return {
       threadId,
       detached: true,
       archived: archive,
+      worktreeRemoved,
     };
   }
 
   _refreshHarnessGuardsForScope({ scope = "all", cwd = null } = {}) {
     const hotUpdatedThreads = [];
     for (const monitor of this.monitors.values()) {
+      const monitorScopeDir = monitor.worktreeInfo?.repoRoot || monitor.cwd;
       const matches =
         scope === "global" ||
         scope === "all" ||
         !cwd ||
+        path.resolve(monitorScopeDir) === path.resolve(cwd) ||
         path.resolve(monitor.cwd) === path.resolve(cwd);
       if (matches) {
-        const compiled = this.harness.compileForSession(monitor.cwd);
+        const compiled = this.harness.compileForSession(monitorScopeDir, {
+          allowedPaths: monitor.allowedPaths,
+        });
         monitor.harnessGuards = compiled.runtimeGuards;
         monitor.injectedLessonIds = compiled.selectedLessons.map((l) => l.id);
         monitor.recordEvent("harness_guards_refreshed", {
           lessonCount: compiled.selectedLessons.length,
           commandGuardCount: compiled.runtimeGuards.commandGuards.length,
           forbidPathGuardCount: compiled.runtimeGuards.forbidPathGuards.length,
+          forbidDiffGuardCount: compiled.runtimeGuards.forbidDiffGuards?.length || 0,
         });
         hotUpdatedThreads.push(monitor.threadId);
       }
@@ -1006,7 +1767,8 @@ export class SupervisorService {
     const scope = args.scope || "project";
     let cwd = args.cwd ? path.resolve(args.cwd) : null;
     if (!cwd && args.threadId && this.monitors.has(args.threadId)) {
-      cwd = this.monitors.get(args.threadId).cwd;
+      const m = this.monitors.get(args.threadId);
+      cwd = m.worktreeInfo?.repoRoot || m.cwd;
     }
 
     const recorded = this.harness.recordLesson({
@@ -1024,11 +1786,40 @@ export class SupervisorService {
 
     const hotUpdatedThreads = this._refreshHarnessGuardsForScope({ scope, cwd });
 
+    // Best-effort live injection of newly learned rule into matching active sessions via `thread/inject_items`
+    const liveInjectedThreads = [];
+    if (args.injectLive !== false && this.client.getConnectionInfo().connected) {
+      const injectText = `[Supervisor Live Guardrail Update] New verified rule (${recorded.lesson.severity}/${recorded.lesson.category}): ${recorded.lesson.rule}`;
+      for (const tid of hotUpdatedThreads) {
+        const m = this.monitors.get(tid);
+        if (!m || m.turnStatus !== "inProgress") continue;
+        try {
+          await this.client.request("thread/inject_items", {
+            threadId: tid,
+            items: [
+              {
+                type: "message",
+                role: "developer",
+                content: [{ type: "input_text", text: injectText }],
+              },
+            ],
+          });
+          m.recordEvent("harness_rule_live_injected", {
+            lessonId: recorded.lesson.id,
+          });
+          liveInjectedThreads.push(tid);
+        } catch {
+          // Graceful fallback if daemon rejects injection
+        }
+      }
+    }
+
     return {
       ...recorded,
       hotUpdatedThreads,
+      liveInjectedThreads,
       note:
-        "Lesson saved to persistent failure harness. Future Codex sessions in this scope will automatically receive it in developerInstructions, and any executable guard rules are now active immediately on matching running sessions.",
+        "Lesson saved to persistent failure harness. Future Codex sessions in this scope will automatically receive it in developerInstructions, executable guard rules are active immediately on matching sessions, and active sessions received live rule injection when supported.",
     };
   }
 
@@ -1036,7 +1827,8 @@ export class SupervisorService {
     const action = args.action || "list";
     let cwd = args.cwd ? path.resolve(args.cwd) : null;
     if (!cwd && args.threadId && this.monitors.has(args.threadId)) {
-      cwd = this.monitors.get(args.threadId).cwd;
+      const m = this.monitors.get(args.threadId);
+      cwd = m.worktreeInfo?.repoRoot || m.cwd;
     }
 
     if (action === "candidates") {
@@ -1066,13 +1858,29 @@ export class SupervisorService {
           includeDisabled: Boolean(args.includeDisabled),
           category: args.category || null,
         })
-        .map(({ _filePath, ...rest }) => rest);
+        .map(({ _filePath, ...rest }) => ({
+          ...rest,
+          isStale: isLessonStale(rest),
+        }));
       return {
         count: lessons.length,
         cwd,
         globalHarnessPath: this.harness.globalPath,
+        roi: this.harness.getRoiSummary({ cwd }),
         lessons,
       };
+    }
+
+    if (action === "sync_agents_md") {
+      if (!cwd) {
+        throw new Error("cwd (or threadId) is required for action='sync_agents_md'");
+      }
+      return this.harness.syncToAgentsMd({
+        cwd,
+        minSeverity: args.minSeverity || "medium",
+        minOccurrences: args.minOccurrences ?? 1,
+        includeGlobal: Boolean(args.includeGlobal),
+      });
     }
 
     if (action === "delete") {
@@ -1119,7 +1927,7 @@ export class SupervisorService {
     }
 
     throw new Error(
-      `Unsupported harness action "${action}". Expected one of: list, candidates, delete, enable, disable, promote.`,
+      `Unsupported harness action "${action}". Expected one of: list, candidates, delete, enable, disable, promote, sync_agents_md.`,
     );
   }
 
@@ -1160,7 +1968,8 @@ export class SupervisorService {
       : existingMonitor
         ? [...existingMonitor.allowedPaths]
         : [];
-    const enableAskSupervisor = args.enableAskSupervisor ?? true;
+    // Quick Win: thread/fork cannot register new dynamicTools; only advertise ask_supervisor if source thread already had it!
+    const effectiveAskSupervisor = Boolean(existingMonitor?.askSupervisorEnabled);
     const useHarness = args.useHarness ?? true;
     const rawCwd = args.cwd || existingMonitor?.cwd || sourceThread.cwd || process.cwd();
     const cwd = path.resolve(rawCwd);
@@ -1170,18 +1979,24 @@ export class SupervisorService {
       ? this.harness.compileForSession(cwd, {
           maxRules: args.harnessMaxRules ?? 15,
           maxChars: args.harnessMaxChars ?? 2400,
+          allowedPaths,
+          prompt: String(args.prompt ?? args.message ?? ""),
         })
       : {
           selectedLessons: [],
           promptBlock: "",
-          runtimeGuards: { commandGuards: [], forbidPathGuards: [] },
+          runtimeGuards: {
+            commandGuards: [],
+            forbidPathGuards: [],
+            forbidDiffGuards: [],
+          },
           paths: { globalHarnessPath: this.harness.globalPath, projectHarnessPath: null },
         };
 
     const developerInstructions = buildSupervisorDeveloperInstructions({
       mode,
       allowedPaths,
-      enableAskSupervisor,
+      enableAskSupervisor: effectiveAskSupervisor,
       harnessPromptBlock: compiledHarness.promptBlock,
       extraInstructions: args.extraInstructions || "",
     });
@@ -1250,14 +2065,24 @@ export class SupervisorService {
       autoInterruptOn:
         args.autoInterruptOn ??
         (existingMonitor ? [...existingMonitor.autoInterruptOn] : undefined),
+      askSupervisorEnabled: effectiveAskSupervisor,
+      autoCompact: Boolean(args.autoCompact ?? existingMonitor?.autoCompact),
       onAutoInterrupt: ({ threadId: tid, turnId: activeTid }) => {
         this._fireAutoInterrupt(tid, activeTid);
+      },
+      onHarnessGuardHit: (info) => this._handleHarnessGuardHit(info),
+      onTurnCompleted: (info) => this._handleMonitorTurnCompleted(info),
+      onStateChange: () => {
+        this._invalidateDaemonListCache();
+        this._persistRuntimeState();
       },
     });
     monitor.originator = forkedThread.originator || "codex-supervisor";
     monitor.forkedFromId = forkedThread.forkedFromId || sourceThreadId;
     this.monitors.set(forkedId, monitor);
     this.writerLockedThreads.delete(forkedId);
+    this._invalidateDaemonListCache();
+    this._persistRuntimeState();
 
     // Hydrate the most recent persisted turn so prior reply/commands remain visible in UI
     try {
@@ -1315,6 +2140,8 @@ export class SupervisorService {
   async getMonitorSnapshot(args = {}) {
     const limit = Math.max(5, Math.min(40, Number(args.limit) || 25));
     const includeDiff = args.includeDiff ?? true;
+    const lastDiffHash = args.lastDiffHash || null;
+    const forceRefresh = Boolean(args.forceRefresh);
 
     let connection = this.client.getConnectionInfo();
     let connectError = null;
@@ -1331,14 +2158,32 @@ export class SupervisorService {
     let daemonThreadsRaw = [];
 
     if (connection.connected) {
-      const [loadedRes, listRes] = await Promise.all([
-        this.client.request("thread/loaded/list", {}).catch(() => ({ data: [] })),
-        this.client
-          .request("thread/list", { limit })
-          .catch(() => ({ data: [] })),
-      ]);
-      loadedIds = new Set(Array.isArray(loadedRes?.data) ? loadedRes.data : []);
-      daemonThreadsRaw = Array.isArray(listRes?.data) ? listRes.data : [];
+      const now = Date.now();
+      const cacheValid =
+        !forceRefresh &&
+        this.daemonListCacheTtlMs > 0 &&
+        now < this._daemonListCache.expiresAt &&
+        this._daemonListCache.limit >= limit;
+
+      if (cacheValid) {
+        loadedIds = new Set(this._daemonListCache.loadedIds);
+        daemonThreadsRaw = this._daemonListCache.daemonThreadsRaw;
+      } else {
+        const [loadedRes, listRes] = await Promise.all([
+          this.client.request("thread/loaded/list", {}).catch(() => ({ data: [] })),
+          this.client
+            .request("thread/list", { limit })
+            .catch(() => ({ data: [] })),
+        ]);
+        loadedIds = new Set(Array.isArray(loadedRes?.data) ? loadedRes.data : []);
+        daemonThreadsRaw = Array.isArray(listRes?.data) ? listRes.data : [];
+        this._daemonListCache = {
+          expiresAt: now + this.daemonListCacheTtlMs,
+          limit,
+          loadedIds: new Set(loadedIds),
+          daemonThreadsRaw,
+        };
+      }
     }
 
     // Merge supervised monitors + loaded/recent daemon threads (deduplicated by threadId)
@@ -1449,23 +2294,27 @@ export class SupervisorService {
       if (this.monitors.has(selectedId)) {
         selected = this._projectSupervisedMonitor(
           this.monitors.get(selectedId),
-          { includeDiff },
+          { includeDiff, lastDiffHash },
         );
       } else if (connection.connected) {
         selected = await this._projectPassiveDaemonThread(
           selectedId,
           threadMap.get(selectedId) || null,
-          { includeDiff },
+          { includeDiff, lastDiffHash },
         );
       }
     }
 
     // Harness summary for selected thread's cwd (or global)
-    const harnessCwd = selected?.cwd || null;
+    const harnessCwd = selected?.worktree?.repoRoot || selected?.cwd || null;
     const harnessLessons = this.harness
       .listLessons({ cwd: harnessCwd, scope: "all", includeDisabled: true })
-      .slice(0, 20)
-      .map(({ _filePath, ...rest }) => rest);
+      .slice(0, 25)
+      .map(({ _filePath, ...rest }) => ({
+        ...rest,
+        isStale: isLessonStale(rest),
+      }));
+    const harnessRoi = this.harness.getRoiSummary({ cwd: harnessCwd });
 
     // Recent workspace directories to pre-populate the "+ 新建会话" drawer
     const recentCwds = [];
@@ -1513,12 +2362,13 @@ export class SupervisorService {
       harness: {
         cwd: harnessCwd,
         globalHarnessPath: this.harness.globalPath,
+        roi: harnessRoi,
         lessons: harnessLessons,
       },
     };
   }
 
-  _projectSupervisedMonitor(m, { includeDiff = true } = {}) {
+  _projectSupervisedMonitor(m, { includeDiff = true, lastDiffHash = null } = {}) {
     const now = Date.now();
     const elapsedSec = m.turnStartedAt
       ? Math.max(0, Math.round(((m.turnCompletedAt || now) - m.turnStartedAt) / 1000))
@@ -1532,6 +2382,9 @@ export class SupervisorService {
       .filter((e) => String(e.type || "").startsWith("anomaly_"))
       .slice(-8);
 
+    const diffHash = m.diffHash || computeDiffHash(m.diffText);
+    const diffUnchanged = Boolean(includeDiff && lastDiffHash && diffHash && lastDiffHash === diffHash);
+
     return {
       source: "supervised",
       canAttach: false,
@@ -1541,6 +2394,7 @@ export class SupervisorService {
       desktopOwned: false,
       writerLocked: false,
       threadId: m.threadId,
+      seq: m.seq,
       name: m.name || m.threadId.slice(0, 8),
       cwd: m.cwd,
       model: m.model,
@@ -1554,6 +2408,12 @@ export class SupervisorService {
       stallSec: m.stallSec,
       allowedPaths: m.allowedPaths,
       autoInterruptOn: [...m.autoInterruptOn],
+      autoCompact: m.autoCompact,
+      compactionCount: m.compactionCount,
+      canRevertFiles: m.turnSnapshots.size > 0,
+      worktree: m.worktreeInfo || null,
+      reviewSourceThreadId: m.reviewSourceThreadId || null,
+      lastReviewReport: m.lastReviewReport || null,
       contextUsage: m.tokenUsage,
       autoApprovedCount: m.autoApprovedLog.length,
       injectedLessonCount: m.injectedLessonIds.length,
@@ -1616,13 +2476,22 @@ export class SupervisorService {
         completedAt: c.completedAt,
       })),
       diffStats: m.diffStats,
-      diff: includeDiff ? String(m.diffText || "").slice(0, 40000) : "",
+      diffHash,
+      diffUnchanged,
+      diff:
+        includeDiff && !diffUnchanged
+          ? String(m.diffText || "").slice(0, 40000)
+          : "",
       events: m.events.slice(-40),
       turnError: m.turnError,
     };
   }
 
-  async _projectPassiveDaemonThread(threadId, meta, { includeDiff = true } = {}) {
+  async _projectPassiveDaemonThread(
+    threadId,
+    meta,
+    { includeDiff = true, lastDiffHash = null } = {},
+  ) {
     const [readRes, turnsRes] = await Promise.all([
       this.client
         .request("thread/read", { threadId, includeTurns: false })
@@ -1713,6 +2582,10 @@ export class SupervisorService {
     }
 
     const combinedDiff = diffChunks.join("\n").slice(0, 40000);
+    const diffHash = computeDiffHash(combinedDiff);
+    const diffUnchanged = Boolean(
+      includeDiff && lastDiffHash && diffHash && lastDiffHash === diffHash,
+    );
     const parsedStats = parseUnifiedDiffStats(combinedDiff);
     const mergedFiles = [...new Set([...parsedStats.files, ...touchedFiles])];
     const statusType =
@@ -1735,6 +2608,7 @@ export class SupervisorService {
       desktopOwned,
       writerLocked,
       threadId,
+      seq: 0,
       name: t.name || meta?.name || threadId.slice(0, 8),
       cwd: t.cwd || meta?.cwd || null,
       model: t.model || meta?.model || null,
@@ -1753,6 +2627,12 @@ export class SupervisorService {
       stallSec: this.defaultStallSec,
       allowedPaths: [],
       autoInterruptOn: DEFAULT_AUTO_INTERRUPT_ANOMALIES,
+      autoCompact: false,
+      compactionCount: 0,
+      canRevertFiles: false,
+      worktree: null,
+      reviewSourceThreadId: null,
+      lastReviewReport: null,
       contextUsage: null,
       autoApprovedCount: 0,
       injectedLessonCount: 0,
@@ -1772,7 +2652,9 @@ export class SupervisorService {
         removedLines: parsedStats.removedLines,
         totalChangedLines: parsedStats.totalChangedLines,
       },
-      diff: includeDiff ? combinedDiff : "",
+      diffHash,
+      diffUnchanged,
+      diff: includeDiff && !diffUnchanged ? combinedDiff : "",
       events: [],
       turnError: latestTurn?.error || null,
     };
@@ -1808,6 +2690,11 @@ export class SupervisorService {
           allowedPaths: Array.isArray(args.allowedPaths)
             ? args.allowedPaths
             : undefined,
+          worktree: Boolean(args.worktree),
+          worktreeSlug: args.worktreeSlug || undefined,
+          baseRef: args.baseRef || undefined,
+          autoCompact: Boolean(args.autoCompact),
+          initialPrompt: String(args.prompt ?? args.message ?? "").trim(),
         });
         const initialPrompt = String(args.prompt ?? args.message ?? "").trim();
         let dispatched = null;
@@ -1815,6 +2702,8 @@ export class SupervisorService {
           dispatched = await this.dispatch({
             threadId: session.threadId,
             prompt: initialPrompt,
+            images: args.images,
+            mentions: args.mentions,
           });
         }
         return {
@@ -1843,6 +2732,75 @@ export class SupervisorService {
           threadId: forked.forkedThreadId,
           result: forked,
         };
+      }
+
+      case "revert": {
+        if (!threadId) throw new Error("threadId is required");
+        const res = await this.revert({
+          threadId,
+          beforeTurnId: args.turnId || args.beforeTurnId || undefined,
+          restoreFiles: Boolean(args.restoreFiles),
+          reason: args.reason || "User reverted turn from Codex Live panel",
+        });
+        return { ok: true, action, threadId, result: res };
+      }
+
+      case "compact": {
+        if (!threadId) throw new Error("threadId is required");
+        const res = await this.compactSession({
+          threadId,
+          reanchor: args.reanchor ?? true,
+        });
+        return { ok: true, action, threadId, result: res };
+      }
+
+      case "review": {
+        const res = await this.reviewSession({
+          threadId: threadId || null,
+          cwd: args.cwd || undefined,
+          target: args.target || "uncommittedChanges",
+          baseBranch: args.baseBranch || undefined,
+          commitSha: args.commitSha || undefined,
+          customInstructions: args.customInstructions || undefined,
+          engine: args.engine || "structured",
+          waitForResult: false,
+        });
+        return {
+          ok: true,
+          action,
+          threadId: res.reviewerThreadId,
+          result: res,
+        };
+      }
+
+      case "review_reject": {
+        if (!threadId) throw new Error("threadId is required");
+        const res = await this.sendReviewFeedback({
+          threadId,
+          customNote: args.message || "",
+        });
+        return { ok: true, action, threadId, result: res };
+      }
+
+      case "worktree_merge": {
+        if (!threadId) throw new Error("threadId is required");
+        const res = await this.manageWorktree({
+          threadId,
+          action: "merge",
+          commitMessage: args.message || null,
+          cleanup: args.cleanup ?? true,
+        });
+        return { ok: Boolean(res.merged), action, threadId, error: res.error || null, result: res };
+      }
+
+      case "worktree_remove": {
+        if (!threadId) throw new Error("threadId is required");
+        const res = await this.manageWorktree({
+          threadId,
+          action: "remove",
+          force: true,
+        });
+        return { ok: true, action, threadId, result: res };
       }
 
       case "attach": {
@@ -1939,6 +2897,8 @@ export class SupervisorService {
             threadId,
             turnId: args.turnId || undefined,
             message: args.message,
+            images: args.images,
+            mentions: args.mentions,
             strategy: args.strategy || "interrupt",
           });
           return { ok: true, action, threadId, result: res };
@@ -1962,7 +2922,7 @@ export class SupervisorService {
           reply: args.reply,
           steerAfter: args.steerAfter,
         });
-        return { ok: true, action, result: res };
+        return { ok: true, action, threadId, result: res };
       }
 
       case "harness_toggle": {
@@ -1972,7 +2932,7 @@ export class SupervisorService {
           cwd: args.cwd || null,
           threadId: threadId || null,
         });
-        return { ok: true, action, result: res };
+        return { ok: true, action, threadId, result: res };
       }
 
       case "harness_delete": {
@@ -1982,7 +2942,17 @@ export class SupervisorService {
           cwd: args.cwd || null,
           threadId: threadId || null,
         });
-        return { ok: true, action, result: res };
+        return { ok: true, action, threadId, result: res };
+      }
+
+      case "harness_sync_agents": {
+        const res = await this.manageHarness({
+          action: "sync_agents_md",
+          cwd: args.cwd || null,
+          threadId: threadId || null,
+          includeGlobal: Boolean(args.includeGlobal),
+        });
+        return { ok: true, action, threadId, result: res };
       }
 
       default:
@@ -1991,6 +2961,8 @@ export class SupervisorService {
   }
 
   shutdown() {
+    this.monitors.clear();
+    this._persistRuntimeState();
     this.client.close();
   }
 }

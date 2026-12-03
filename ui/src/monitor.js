@@ -127,8 +127,18 @@ function buildStaticShell() {
           <label for="ns-prompt">首条任务指令（可选）</label>
           <textarea id="ns-prompt" placeholder="可选：创建后立即派发给 Codex 的任务（留空则创建待命会话，Cmd/Ctrl+Enter 提交）"></textarea>
         </div>
+        <div class="ns-checks">
+          <label class="ns-check" title="在 .codex-supervisor/worktrees/ 下创建独立 Git 分支沙盒，避免并行任务互相踩踏">
+            <input id="ns-worktree" type="checkbox" />
+            <span>🌿 独立 Git Worktree 沙盒</span>
+          </label>
+          <label class="ns-check" title="当上下文使用率 >= 85% 时在回合间隙自动原地压缩并重锚定计划与 Harness">
+            <input id="ns-autocompact" type="checkbox" />
+            <span>🗜 上下文高压自动压缩 (≥85%)</span>
+          </label>
+        </div>
         <div class="ns-footer">
-          <span class="ns-hint">走 codex_session_start 通道，自动注入项目 Harness 错题本规则</span>
+          <span class="ns-hint">走 codex_session_start 通道，自动按上下文路由项目 Harness 规则</span>
           <div class="ns-actions">
             <button id="ns-cancel" type="button" class="btn-ghost">取消</button>
             <button id="ns-submit" type="button" class="btn-primary">创建并启动</button>
@@ -152,6 +162,7 @@ function buildStaticShell() {
         <main class="detail-pane">
           <div id="thread-header" class="thread-header"></div>
           <div id="lock-banner-slot"></div>
+          <div id="util-banner-slot"></div>
           <div id="live-banner-slot"></div>
           <div id="pending-slot"></div>
           <nav class="tabs" id="tabs-bar">
@@ -162,6 +173,10 @@ function buildStaticShell() {
           </nav>
           <section id="tab-body" class="tab-body"></section>
           <footer class="composer">
+            <div id="attach-bar" class="attach-bar hidden">
+              <input id="attach-mentions" class="attach-input" type="text" placeholder="@关键文件引用（逗号分隔，如 src/auth.ts, package.json）" autocomplete="off" />
+              <input id="attach-images" class="attach-input" type="text" placeholder="🖼 本地截图路径（逗号分隔，如 /tmp/ui-bug.png）" autocomplete="off" />
+            </div>
             <div class="composer-row">
               <textarea id="steer-input" placeholder="给当前 Codex 发指令或纠偏（1-3 句：错因 + 下一步）… Cmd/Ctrl+Enter 发送"></textarea>
               <div class="composer-actions">
@@ -169,7 +184,10 @@ function buildStaticShell() {
                 <button id="btn-steer-queue" class="btn-ghost" title="等当前命令跑完后再读取">排队发送</button>
               </div>
             </div>
-            <div id="toast-bar" class="toast"></div>
+            <div class="composer-meta-row">
+              <div id="toast-bar" class="toast"></div>
+              <button id="btn-toggle-attach" type="button" class="btn-ghost btn-xs" title="附带 @文件引用 或 🖼 本地截图 (localImage + mention)">📎 @文件 / 截图</button>
+            </div>
           </footer>
         </main>
       </div>
@@ -183,18 +201,39 @@ function buildStaticShell() {
   const nsModeEl = document.getElementById("ns-mode");
   const nsSandboxEl = document.getElementById("ns-sandbox");
   const nsPromptEl = document.getElementById("ns-prompt");
+  const nsWorktreeEl = document.getElementById("ns-worktree");
+  const nsAutoCompactEl = document.getElementById("ns-autocompact");
   const btnNewSession = document.getElementById("btn-new-session");
+  const attachBarEl = document.getElementById("attach-bar");
+  const attachMentionsEl = document.getElementById("attach-mentions");
+  const attachImagesEl = document.getElementById("attach-images");
+
+  const parseCsvList = (val) =>
+    String(val || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+  document.getElementById("btn-toggle-attach").addEventListener("click", () => {
+    attachBarEl.classList.toggle("hidden");
+    if (!attachBarEl.classList.contains("hidden")) {
+      attachMentionsEl.focus();
+    }
+  });
 
   const closeNewSessionDrawer = (clearFields = false) => {
     drawerEl.classList.add("hidden");
     if (clearFields) {
       nsNameEl.value = "";
       nsPromptEl.value = "";
+      nsWorktreeEl.checked = false;
+      nsAutoCompactEl.checked = false;
     }
   };
 
   const openNewSessionDrawer = () => {
     const defaultCwd =
+      state.snapshot?.selected?.worktree?.repoRoot ||
       state.snapshot?.selected?.cwd ||
       state.snapshot?.workspaceDefaults?.defaultCwd ||
       "";
@@ -227,6 +266,7 @@ function buildStaticShell() {
   const submitNewSession = async () => {
     const cwd =
       nsCwdEl.value.trim() ||
+      state.snapshot?.selected?.worktree?.repoRoot ||
       state.snapshot?.selected?.cwd ||
       state.snapshot?.workspaceDefaults?.defaultCwd ||
       "";
@@ -234,6 +274,10 @@ function buildStaticShell() {
     const mode = nsModeEl.value || "balanced";
     const sandbox = nsSandboxEl.value || "workspace-write";
     const prompt = nsPromptEl.value.trim();
+    const worktree = Boolean(nsWorktreeEl.checked);
+    const autoCompact = Boolean(nsAutoCompactEl.checked);
+    const mentions = parseCsvList(attachMentionsEl.value);
+    const images = parseCsvList(attachImagesEl.value);
 
     await runUiAction(
       {
@@ -242,15 +286,22 @@ function buildStaticShell() {
         name: name || undefined,
         mode,
         sandbox,
+        worktree,
+        autoCompact,
         prompt: prompt || undefined,
+        mentions: mentions.length ? mentions : undefined,
+        images: images.length ? images : undefined,
       },
       () => {
         closeNewSessionDrawer(true);
         state.activeTab = "live";
+        state.lastTabRenderKey = "";
         setToast(
-          prompt
-            ? "已创建共享守护进程会话并开始执行任务"
-            : "已创建共享守护进程会话（自带实时流与 Watchdog）",
+          worktree
+            ? "🌿 已在独立 Git Worktree 沙盒创建受监工会话"
+            : prompt
+              ? "已创建共享守护进程会话并开始执行任务"
+              : "已创建共享守护进程会话（自带实时流与 Watchdog）",
           "ok",
         );
       },
@@ -281,11 +332,13 @@ function buildStaticShell() {
   });
 
   document.getElementById("btn-refresh").addEventListener("click", () => {
-    pollOnce(true);
+    state.lastTabRenderKey = "";
+    pollOnce(true, { force: true });
   });
 
   const switchToThread = (nextId) => {
     if (!beginThreadSwitch(state, nextId)) return;
+    state.lastTabRenderKey = "";
     setToast("正在切换会话…", "");
     renderAll();
     pollOnce(true, { force: true });
@@ -301,6 +354,7 @@ function buildStaticShell() {
     const btn = ev.target.closest("button[data-tab]");
     if (!btn) return;
     state.activeTab = btn.dataset.tab;
+    state.lastTabRenderKey = "";
     renderAll();
   });
 
@@ -316,6 +370,7 @@ function buildStaticShell() {
       () => {
         if (message) input.value = "";
         state.activeTab = "live";
+        state.lastTabRenderKey = "";
         setToast(
           message
             ? "⑂ 已基于完整上下文 Fork 到共享守护进程并发送指令"
@@ -345,16 +400,22 @@ function buildStaticShell() {
       await forkThread(target.threadId, message);
       return;
     }
+    const mentions = parseCsvList(attachMentionsEl.value);
+    const images = parseCsvList(attachImagesEl.value);
     await runUiAction(
       {
         action: "steer",
         threadId: target.threadId,
         turnId: target.turnId || undefined,
         message,
+        mentions: mentions.length ? mentions : undefined,
+        images: images.length ? images : undefined,
         strategy,
       },
       () => {
         input.value = "";
+        attachMentionsEl.value = "";
+        attachImagesEl.value = "";
         setToast(
           strategy === "interrupt"
             ? "⚡ 已打断当前回合并发送新指令"
@@ -391,6 +452,12 @@ function buildStaticShell() {
   });
 
   document.getElementById("thread-header").addEventListener("click", async (ev) => {
+    const hostMsgBtn = ev.target.closest("button[data-host-send]");
+    if (hostMsgBtn) {
+      await sendToHostConversation(hostMsgBtn.dataset.hostSend);
+      return;
+    }
+
     const btn = ev.target.closest("button[data-action]");
     if (!btn || btn.disabled) return;
     const target = getActionTarget(state);
@@ -413,6 +480,60 @@ function buildStaticShell() {
       );
     } else if (action === "fork") {
       await forkThread(threadId, input.value.trim());
+    } else if (action === "compact") {
+      await runUiAction({ action: "compact", threadId, reanchor: true }, () =>
+        setToast("🗜 已触发原地上下文压缩并重锚定计划与 Harness", "ok"),
+      );
+    } else if (action === "review") {
+      await runUiAction(
+        { action: "review", threadId, target: "uncommittedChanges", engine: "structured" },
+        () => {
+          state.activeTab = "live";
+          state.lastTabRenderKey = "";
+          setToast("🔍 已在独立只读线程发起盲审，正在实时流式输出", "ok");
+        },
+        { redirectToReturnedThread: true },
+      );
+    } else if (action === "revert") {
+      const restoreFiles = btn.dataset.restoreFiles === "true";
+      await runUiAction(
+        { action: "revert", threadId, turnId, restoreFiles },
+        (res) => {
+          state.lastTabRenderKey = "";
+          const restored = res?.result?.filesRestored?.restored;
+          setToast(
+            restored
+              ? "⏪ 已原子回滚本轮对话与本地工作区文件"
+              : "⏪ 已回滚本轮对话历史",
+            "ok",
+          );
+        },
+      );
+    }
+  });
+
+  document.getElementById("util-banner-slot").addEventListener("click", async (ev) => {
+    const btn = ev.target.closest("button[data-action]");
+    if (!btn || btn.disabled) return;
+    const target = getActionTarget(state);
+    const threadId = btn.dataset.threadId || target.threadId;
+    if (!target.ready || !threadId || threadId !== target.threadId) return;
+
+    const action = btn.dataset.action;
+    if (action === "compact") {
+      await runUiAction({ action: "compact", threadId, reanchor: true }, () =>
+        setToast("🗜 已原地压缩上下文并重锚定计划与 Harness", "ok"),
+      );
+    } else if (action === "worktree_merge") {
+      await runUiAction(
+        { action: "worktree_merge", threadId, cleanup: true },
+        () => setToast("🔀 Worktree 分支已成功合并回主干并清理", "ok"),
+      );
+    } else if (action === "worktree_remove") {
+      await runUiAction(
+        { action: "worktree_remove", threadId },
+        () => setToast("🗑 已清理 Worktree 沙盒与临时分支", "ok"),
+      );
     }
   });
 
@@ -453,6 +574,12 @@ function buildStaticShell() {
   });
 
   document.getElementById("pending-slot").addEventListener("click", async (ev) => {
+    const hostSendBtn = ev.target.closest("button[data-host-send]");
+    if (hostSendBtn) {
+      await sendToHostConversation(hostSendBtn.dataset.hostSend);
+      return;
+    }
+
     const btn = ev.target.closest("button[data-respond-req]");
     if (!btn || btn.disabled) return;
     const target = getActionTarget(state);
@@ -495,6 +622,35 @@ function buildStaticShell() {
   });
 
   document.getElementById("tab-body").addEventListener("click", async (ev) => {
+    const ctxBtn = ev.target.closest("button[data-ctx-id]");
+    if (ctxBtn) {
+      ev.stopPropagation();
+      const entry = hostContextPayloads.get(ctxBtn.dataset.ctxId);
+      if (entry) {
+        await attachContextToHost(entry.label, entry.text);
+      }
+      return;
+    }
+
+    const hostSendBtn = ev.target.closest("button[data-host-send]");
+    if (hostSendBtn) {
+      ev.stopPropagation();
+      await sendToHostConversation(hostSendBtn.dataset.hostSend);
+      return;
+    }
+
+    const reviewRejectBtn = ev.target.closest("button[data-action='review_reject']");
+    if (reviewRejectBtn && !reviewRejectBtn.disabled) {
+      ev.stopPropagation();
+      const target = getActionTarget(state);
+      const threadId = reviewRejectBtn.dataset.threadId || target.threadId;
+      if (!target.ready || !threadId) return;
+      await runUiAction({ action: "review_reject", threadId }, () => {
+        setToast("↩ 已将盲审问题一键打回原线程修复", "ok");
+      });
+      return;
+    }
+
     const fileBtn = ev.target.closest("button[data-open-file]");
     if (fileBtn) {
       ev.stopPropagation();
@@ -510,6 +666,7 @@ function buildStaticShell() {
       for (const k of keys) {
         state.collapseOverrides.set(k, expand);
       }
+      state.lastTabRenderKey = "";
       renderAll();
       return;
     }
@@ -519,6 +676,7 @@ function buildStaticShell() {
       const key = accBtn.dataset.accKey;
       const def = accBtn.dataset.accDefault === "true";
       toggleSectionExpanded(state, key, def);
+      state.lastTabRenderKey = "";
       renderAll();
       return;
     }
@@ -530,7 +688,10 @@ function buildStaticShell() {
       if (!target.ready) return;
       const act = harnessBtn.dataset.harnessAction;
       const lessonId = harnessBtn.dataset.lessonId;
-      const cwd = state.snapshot?.selected?.cwd || null;
+      const cwd =
+        state.snapshot?.selected?.worktree?.repoRoot ||
+        state.snapshot?.selected?.cwd ||
+        null;
       const threadId = target.threadId;
       if (act === "toggle") {
         const enabled = harnessBtn.dataset.nextEnabled === "true";
@@ -543,9 +704,63 @@ function buildStaticShell() {
           { action: "harness_delete", lessonId, cwd, threadId },
           () => setToast("已删除 Harness 规则", "ok"),
         );
+      } else if (act === "sync_agents") {
+        await runUiAction(
+          { action: "harness_sync_agents", cwd, threadId },
+          (res) => {
+            const cnt = res?.result?.syncedCount ?? 0;
+            setToast(`📄 已同步 ${cnt} 条高置信度规则到仓库 AGENTS.md`, "ok");
+          },
+        );
       }
     }
   });
+}
+
+const hostContextPayloads = new Map();
+
+function registerHostContextPayload(id, label, text) {
+  hostContextPayloads.set(id, { label, text });
+  return id;
+}
+
+function canUpdateHostContext() {
+  return Boolean(state.hostCapabilities?.updateModelContext);
+}
+
+function canSendHostMessage() {
+  return Boolean(state.hostCapabilities?.message);
+}
+
+async function attachContextToHost(label, text) {
+  if (!canUpdateHostContext()) {
+    setToast("当前全屏视图没有绑定的对话上下文", "warn");
+    return;
+  }
+  try {
+    await app.updateModelContext({
+      content: [{ type: "text", text: String(text || "").slice(0, 12000) }],
+    });
+    setToast(`📎 已将「${label}」挂载到你下一条对话消息的上下文胶囊`, "ok");
+  } catch (err) {
+    setToast(`挂载上下文失败: ${err?.message || err}`, "err");
+  }
+}
+
+async function sendToHostConversation(text) {
+  if (!canSendHostMessage()) {
+    setToast("当前视图不支持直接向主对话发送消息", "warn");
+    return;
+  }
+  try {
+    await app.sendMessage({
+      role: "user",
+      content: [{ type: "text", text: String(text || "").slice(0, 4000) }],
+    });
+    setToast("🤖 已唤醒 Antigravity 架构师接管审查", "ok");
+  } catch (err) {
+    setToast(`发送至主对话失败: ${err?.message || err}`, "err");
+  }
 }
 
 async function openFileInHost(filePath) {
@@ -806,6 +1021,7 @@ function renderSelectedThread(snap) {
   const sel = snap.selected;
   const headerEl = document.getElementById("thread-header");
   const lockSlot = document.getElementById("lock-banner-slot");
+  const utilSlot = document.getElementById("util-banner-slot");
   const liveSlot = document.getElementById("live-banner-slot");
   const pendingSlot = document.getElementById("pending-slot");
   const tabBody = document.getElementById("tab-body");
@@ -831,8 +1047,10 @@ function renderSelectedThread(snap) {
     updateComposerState();
     headerEl.innerHTML = `<div class="thread-title">未选择会话</div>`;
     lockSlot.innerHTML = "";
+    utilSlot.innerHTML = "";
     liveSlot.innerHTML = "";
     pendingSlot.innerHTML = "";
+    state.lastTabRenderKey = "";
     tabBody.innerHTML = `<div class="empty-state">点左上角「+ 新建会话」在共享守护进程启动新任务，或在左侧选择任一会话，即可实时围观思考流、终端输出和代码 Diff。</div>`;
     return;
   }
@@ -883,8 +1101,31 @@ function renderSelectedThread(snap) {
       `;
     }
   } else {
+    const extraSupervisedBtns = [];
+    if (!running) {
+      extraSupervisedBtns.push(
+        `<button class="btn-ghost btn-xs" data-action="review" ${boundAttrs} ${disabledAttr} title="拉起独立只读 Reviewer 线程进行无偏见盲审">🔍 独立盲审</button>`,
+      );
+      if (sel.turnId) {
+        extraSupervisedBtns.push(
+          `<button class="btn-ghost btn-xs" data-action="revert" data-restore-files="${sel.canRevertFiles ? "true" : "false"}" ${boundAttrs} ${disabledAttr} title="${sel.canRevertFiles ? "原子回滚本轮对话与本地工作区文件快照" : "回滚本轮对话历史"}">⏪ 回滚本轮</button>`,
+        );
+      }
+    }
+    if (ctxPct != null && ctxPct >= 75 && !running) {
+      extraSupervisedBtns.push(
+        `<button class="btn-warn btn-xs" data-action="compact" ${boundAttrs} ${disabledAttr} title="原地压缩上下文并重锚定计划与 Harness">🗜 压缩</button>`,
+      );
+    }
+    if (canSendHostMessage()) {
+      const reviewAsk = `请审查 Codex 会话 ${sel.threadId}（${sel.name || "unnamed"}，状态 ${sel.turnStatus}，目录 ${sel.cwd || ""}），给出下一步决策或接管处理。`;
+      extraSupervisedBtns.push(
+        `<button class="btn-ghost btn-xs" data-host-send="${esc(reviewAsk)}" title="唤醒 Antigravity 主对话架构师接管审查">🤖 交架构师</button>`,
+      );
+    }
     primaryActionsHtml = `
-      <button class="btn-ghost" data-action="detach" ${boundAttrs} ${disabledAttr} title="解除监工附着">解除监工</button>
+      ${extraSupervisedBtns.join("")}
+      <button class="btn-ghost btn-xs" data-action="detach" ${boundAttrs} ${disabledAttr} title="解除监工附着">解除监工</button>
     `;
   }
 
@@ -905,7 +1146,9 @@ function renderSelectedThread(snap) {
       <span class="${statusPillCls}">${esc(statusText)}</span>
       ${sel.source === "supervised" ? `<span class="pill pill-live">监工 · ${esc(sel.mode || "balanced")}</span>` : `<span class="pill">守护进程旁观</span>`}
       ${sel.writerLocked ? `<span class="pill pill-warn">🔒 桌面端锁定</span>` : sel.desktopOwned ? `<span class="pill">Codex Desktop</span>` : ""}
+      ${sel.worktree && !sel.worktree.cleanedUp ? `<span class="pill pill-running" title="${esc(sel.worktree.worktreePath)}">🌿 ${esc(sel.worktree.branch)}</span>` : ""}
       ${sel.forkedFromId ? `<span class="pill" title="分叉自 ${esc(sel.forkedFromId)}">⑂ Fork</span>` : ""}
+      ${sel.compactionCount > 0 ? `<span class="pill">🗜 已压缩 ${sel.compactionCount} 次</span>` : ""}
       ${sel.model ? `<span class="pill">${esc(sel.model)}</span>` : ""}
       ${sel.cwd ? `<span class="pill" title="${esc(sel.cwd)}">${esc(shortCwd(sel.cwd))}</span>` : ""}
       ${diffAdded || diffRemoved ? `<span class="pill">+${diffAdded} / -${diffRemoved}</span>` : ""}
@@ -942,6 +1185,35 @@ function renderSelectedThread(snap) {
   } else {
     lockSlot.innerHTML = "";
   }
+
+  // Worktree & Context-Pressure utility banners
+  const utilBanners = [];
+  if (sel.worktree && !sel.worktree.cleanedUp) {
+    utilBanners.push(`
+      <div class="util-banner">
+        <div class="util-banner-text">
+          <span>🌿 <b>Worktree 隔离沙盒</b> · 分支 <code>${esc(sel.worktree.branch)}</code></span>
+        </div>
+        <div class="util-banner-actions">
+          <button class="btn-success btn-xs" data-action="worktree_merge" ${boundAttrs} ${disabledAttr} title="提交改动并合并回主分支，随后清理 Worktree">🔀 合并回主干</button>
+          <button class="btn-ghost btn-xs" data-action="worktree_remove" ${boundAttrs} ${disabledAttr} title="放弃并移除该隔离 Worktree">🗑 清理</button>
+        </div>
+      </div>
+    `);
+  }
+  if (ctxPct != null && ctxPct >= 85 && sel.source === "supervised") {
+    utilBanners.push(`
+      <div class="util-banner warn">
+        <div class="util-banner-text">
+          <span>⚠️ <b>上下文高压 (${ctxPct}%)</b> · 可原地压缩并重锚定当前计划、allowedPaths 与 Harness 规则</span>
+        </div>
+        <div class="util-banner-actions">
+          <button class="btn-warn btn-xs" data-action="compact" ${boundAttrs} ${disabledAttr}>🗜 立即原地压缩</button>
+        </div>
+      </div>
+    `);
+  }
+  utilSlot.innerHTML = utilBanners.join("");
 
   // Live banner when actively running
   if (running) {
@@ -990,6 +1262,7 @@ function renderSelectedThread(snap) {
             const reasons = (req.riskReasons || []).length
               ? `<div style="font-size:11px;color:var(--danger)">拦截原因：${esc(req.riskReasons.join(", "))}</div>`
               : "";
+            const escalatePrompt = `Codex 会话 ${sel.threadId} 正在等待处理（${req.requestId}: ${req.summary}）。请查看并帮我拍板回复。`;
             return `
               <div class="pending-card ${isAsk ? "ask" : ""}">
                 <div class="pending-title">
@@ -1005,9 +1278,15 @@ function renderSelectedThread(snap) {
                       ? `<button class="btn-primary" ${boundAttrs} ${disabledAttr} data-respond-req="${esc(req.requestId)}" data-kind="${esc(req.kind)}">回复 Codex</button>`
                       : `
                         <button class="btn-success" ${boundAttrs} ${disabledAttr} data-respond-req="${esc(req.requestId)}" data-kind="${esc(req.kind)}" data-decision="accept">放行</button>
+                        <button class="btn-ghost" ${boundAttrs} ${disabledAttr} data-respond-req="${esc(req.requestId)}" data-kind="${esc(req.kind)}" data-decision="acceptForSession" title="本会话内同类操作自动放行">本会话放行</button>
                         <button class="btn-danger" ${boundAttrs} ${disabledAttr} data-respond-req="${esc(req.requestId)}" data-kind="${esc(req.kind)}" data-decision="decline">拒绝</button>
                         <button class="btn-ghost" ${boundAttrs} ${disabledAttr} data-respond-req="${esc(req.requestId)}" data-kind="${esc(req.kind)}" data-decision="cancel">打断回合</button>
                       `
+                  }
+                  ${
+                    canSendHostMessage()
+                      ? `<button class="btn-ghost btn-xs" data-host-send="${esc(escalatePrompt)}" title="让 Antigravity 架构师接管拍板">🤖 架构师接管</button>`
+                      : ""
                   }
                 </div>
               </div>
@@ -1018,7 +1297,23 @@ function renderSelectedThread(snap) {
     `;
   }
 
-  // Render active tab body
+  // Incremental / selection-safe rendering for #tab-body:
+  // 1. Skip DOM replacement while the user is actively selecting text inside #tab-body (copy-safe!).
+  // 2. Skip redundant innerHTML rewrites when the tab render signature hasn't changed.
+  const selObj = window.getSelection?.();
+  const hasSelectionInTab = Boolean(
+    selObj &&
+      !selObj.isCollapsed &&
+      selObj.rangeCount > 0 &&
+      tabBody.contains(selObj.anchorNode),
+  );
+  const tabRenderKey = computeTabRenderKey(sel, snap.harness);
+  if (hasSelectionInTab || tabRenderKey === state.lastTabRenderKey) {
+    return;
+  }
+  state.lastTabRenderKey = tabRenderKey;
+  hostContextPayloads.clear();
+
   const prevScrollTop = tabBody.scrollTop;
   const nearBottom =
     tabBody.scrollHeight - tabBody.scrollTop - tabBody.clientHeight < 40;
@@ -1040,6 +1335,37 @@ function renderSelectedThread(snap) {
   }
 }
 
+function computeTabRenderKey(sel, harness) {
+  const cmdsSig = (sel.commands || [])
+    .slice(-8)
+    .map((c) => `${c.itemId}:${c.status}:${c.exitCode}:${(c.outputTail || "").length}`)
+    .join("|");
+  const harnessSig =
+    state.activeTab === "harness"
+      ? `${(harness?.lessons || []).map((l) => `${l.id}:${l.enabled}:${l.blockedCount || 0}`).join(",")}:${harness?.roi?.totalBlocked || 0}:${(sel.events || []).length}`
+      : "";
+  const collapseSig = [...state.collapseOverrides.entries()]
+    .map(([k, v]) => `${k}=${v ? 1 : 0}`)
+    .join(",");
+  return [
+    state.activeTab,
+    sel.threadId,
+    sel.turnStatus,
+    sel.seq || 0,
+    sel.diffHash || "",
+    (sel.streamingAgentMessage || "").length,
+    (sel.streamingReasoning || "").length,
+    (sel.agentMessages || []).length,
+    (sel.anomalies || []).length,
+    sel.lastReviewReport?.completedAt || 0,
+    cmdsSig,
+    harnessSig,
+    collapseSig,
+    canUpdateHostContext() ? 1 : 0,
+    canSendHostMessage() ? 1 : 0,
+  ].join("::");
+}
+
 function renderCommandAccordionRow(c, keyPrefix, idx) {
   const key = `${keyPrefix}:${c.itemId || idx}`;
   const isRunning = c.status === "inProgress";
@@ -1057,6 +1383,18 @@ function renderCommandAccordionRow(c, keyPrefix, idx) {
       ? `<span class="pill pill-live">exit 0${c.durationMs != null ? ` · ${(c.durationMs / 1000).toFixed(1)}s` : ""}</span>`
       : `<span class="pill pill-danger">exit ${esc(c.exitCode ?? "?")}</span>`;
 
+  const cmdCtxBtn =
+    open && canUpdateHostContext()
+      ? (() => {
+          const ctxId = registerHostContextPayload(
+            `cmd:${c.itemId || idx}`,
+            `命令 ${summary.slice(0, 32)}`,
+            `[Codex Command Output]\nThread: ${state.displayedThreadId}\nCommand: ${raw}\nStatus: ${c.status} (exit ${c.exitCode ?? "?"})\nOutput:\n${c.outputTail || "(empty)"}`,
+          );
+          return `<div class="inline-card-actions"><button type="button" class="btn-ghost btn-xs" data-ctx-id="${esc(ctxId)}">📎 挂载输出到对话</button></div>`;
+        })()
+      : "";
+
   return `
     <div class="cmd-row ${open ? "open" : ""}">
       <button type="button" class="acc-toggle" data-acc-key="${esc(key)}" data-acc-default="${defaultOpen}">
@@ -1072,6 +1410,100 @@ function renderCommandAccordionRow(c, keyPrefix, idx) {
             <div class="cmd-detail">
               ${showRawSeparately ? `<div class="cmd-raw">$ ${esc(raw)}</div>` : ""}
               ${c.outputTail ? `<pre class="cmd-out">${esc(c.outputTail)}</pre>` : `<div style="font-size:11px;color:var(--fg-3)">(无终端输出)</div>`}
+              ${cmdCtxBtn}
+            </div>
+          `
+          : ""
+      }
+    </div>
+  `;
+}
+
+function renderBlindReviewCard(sel) {
+  const rep = sel.lastReviewReport;
+  if (!rep) return "";
+  const tid = sel.threadId;
+  const revKey = `review:${tid}:${rep.completedAt || 0}`;
+  const revOpen = isSectionExpanded(state, revKey, true);
+  const s = rep.structured;
+  const verdict = s?.verdict || rep.status || "completed";
+  const verdictCls =
+    verdict === "approve"
+      ? "pill pill-live"
+      : verdict === "request_changes"
+        ? "pill pill-danger"
+        : "pill pill-warn";
+
+  const ctxId = canUpdateHostContext()
+    ? registerHostContextPayload(
+        `review:${tid}`,
+        "独立盲审报告",
+        `[Codex Blind Review Report]\nSource Thread: ${tid}\nReviewer Thread: ${rep.reviewerThreadId}\nVerdict: ${verdict}\n${s ? JSON.stringify(s, null, 2) : rep.rawText || ""}`,
+      )
+    : null;
+  const askArchText = `Codex 独立盲审线程 ${rep.reviewerThreadId} 已完成对 ${tid} 的审查（结论: ${verdict}）。请帮我拍板哪些问题需要打回修复。`;
+  const hasIssues = Boolean(
+    s &&
+      ((s.blockingBugs?.length || 0) > 0 ||
+        (s.missingEdgeCases?.length || 0) > 0 ||
+        (s.scopeViolations?.length || 0) > 0),
+  );
+  const targetThreadForReject = rep.sourceThreadId || tid;
+
+  const bodyHtml = s
+    ? `
+      ${s.summary ? `<div style="margin-bottom:6px;font-weight:550">${esc(s.summary)}</div>` : ""}
+      ${
+        s.blockingBugs?.length
+          ? `<div class="review-section-title">🚨 阻塞 Bug (${s.blockingBugs.length})</div><ul class="review-list">${s.blockingBugs
+              .map(
+                (b) =>
+                  `<li><code>${esc(b.file)}${b.line ? `:${b.line}` : ""}</code> — ${esc(b.issue)} <span style="color:var(--fg-2)">(建议：${esc(b.fix)})</span></li>`,
+              )
+              .join("")}</ul>`
+          : ""
+      }
+      ${
+        s.missingEdgeCases?.length
+          ? `<div class="review-section-title">🧪 漏测边界 (${s.missingEdgeCases.length})</div><ul class="review-list">${s.missingEdgeCases
+              .map((e) => `<li><b>${esc(e.area)}</b>: ${esc(e.detail)}</li>`)
+              .join("")}</ul>`
+          : ""
+      }
+      ${
+        s.scopeViolations?.length
+          ? `<div class="review-section-title">🚧 越界修改 (${s.scopeViolations.length})</div><ul class="review-list">${s.scopeViolations
+              .map((v) => `<li><code>${esc(v.file)}</code>: ${esc(v.reason)}</li>`)
+              .join("")}</ul>`
+          : ""
+      }
+    `
+    : `<div class="md-body">${renderSafeMarkdown(rep.rawText || "")}</div>`;
+
+  return `
+    <div class="card ${revOpen ? "open" : ""}">
+      <button type="button" class="acc-toggle" data-acc-key="${esc(revKey)}" data-acc-default="true">
+        <span class="acc-left">
+          <span class="chev">▸</span>
+          <span>🔍 独立盲审报告</span>
+          ${!revOpen && s?.summary ? `<span class="acc-preview">${esc(s.summary)}</span>` : ""}
+        </span>
+        <span class="acc-right"><span class="${verdictCls}">${esc(verdict)}</span></span>
+      </button>
+      ${
+        revOpen
+          ? `
+            <div class="card-body">
+              ${bodyHtml}
+              <div class="inline-card-actions">
+                ${
+                  hasIssues || verdict !== "approve"
+                    ? `<button type="button" class="btn-primary btn-xs" data-action="review_reject" data-thread-id="${esc(targetThreadForReject)}">↩ 打回原线程修复</button>`
+                    : ""
+                }
+                ${ctxId ? `<button type="button" class="btn-ghost btn-xs" data-ctx-id="${esc(ctxId)}">📎 挂载报告到对话</button>` : ""}
+                ${canSendHostMessage() ? `<button type="button" class="btn-ghost btn-xs" data-host-send="${esc(askArchText)}">🤖 架构师拍板</button>` : ""}
+              </div>
             </div>
           `
           : ""
@@ -1090,10 +1522,36 @@ function renderLiveTab(sel) {
       `<div class="anomaly-banner"><b>回合错误：</b>${esc(sel.turnError.message || JSON.stringify(sel.turnError))}</div>`,
     );
   }
-  for (const a of (sel.anomalies || []).slice(-3).reverse()) {
-    blocks.push(
-      `<div class="anomaly-banner"><b>Watchdog 告警 (${esc(a.type)})：</b>${esc(a.message || JSON.stringify(a))}</div>`,
-    );
+  const anomalies = (sel.anomalies || []).slice(-3).reverse();
+  for (let i = 0; i < anomalies.length; i += 1) {
+    const a = anomalies[i];
+    const msg = a.message || JSON.stringify(a);
+    const ctxId = canUpdateHostContext()
+      ? registerHostContextPayload(
+          `anom:${tid}:${i}`,
+          `Watchdog 告警 ${a.type}`,
+          `[Codex Watchdog Anomaly]\nThread: ${tid}\nType: ${a.type}\nDetails: ${msg}`,
+        )
+      : null;
+    const askText = `Codex 会话 ${tid} 触发了 Watchdog 告警 (${a.type})：${msg}。请帮我检查并给出下一步纠偏。`;
+    blocks.push(`
+      <div class="anomaly-banner">
+        <div><b>Watchdog 告警 (${esc(a.type)})：</b>${esc(msg)}</div>
+        ${
+          ctxId || canSendHostMessage()
+            ? `<div class="inline-card-actions">
+                ${ctxId ? `<button type="button" class="btn-ghost btn-xs" data-ctx-id="${esc(ctxId)}">📎 挂载到对话</button>` : ""}
+                ${canSendHostMessage() ? `<button type="button" class="btn-ghost btn-xs" data-host-send="${esc(askText)}">🤖 让架构师接管</button>` : ""}
+              </div>`
+            : ""
+        }
+      </div>
+    `);
+  }
+
+  // 1b. Structured Blind Review Report card (if available)
+  if (sel.lastReviewReport) {
+    blocks.push(renderBlindReviewCard(sel));
   }
 
   // 2. Plan card (collapsible; open by default while running or incomplete)
@@ -1292,6 +1750,17 @@ function renderDiffTab(sel) {
             .join("")
         : "";
 
+      const diffCtxBtn = canUpdateHostContext()
+        ? (() => {
+            const ctxId = registerHostContextPayload(
+              `diff:${tid}:${idx}`,
+              `Diff ${sec.file}`,
+              `[Codex Live Diff]\nThread: ${tid}\nFile: ${abs} (+${sec.added}/-${sec.removed})\n\`\`\`diff\n${sec.lines.join("\n").slice(0, 8000)}\n\`\`\``,
+            );
+            return `<button type="button" class="btn-ghost btn-xs" data-ctx-id="${esc(ctxId)}" title="挂载该文件 Diff 到你下一条对话上下文">📎 挂载</button>`;
+          })()
+        : "";
+
       return `
         <div class="diff-file-card ${open ? "open" : ""}">
           <div class="diff-file-head">
@@ -1305,6 +1774,7 @@ function renderDiffTab(sel) {
                 <span class="pill pill-danger">-${sec.removed}</span>
               </span>
             </button>
+            ${diffCtxBtn}
             <button type="button" class="btn-ghost btn-xs" data-open-file="${esc(abs)}" title="在 Antigravity 中打开">打开</button>
           </div>
           ${open ? `<div class="diff-view">${linesHtml}</div>` : ""}
@@ -1345,6 +1815,11 @@ function renderCommandsTab(sel) {
 function renderHarnessTab(sel, harness) {
   const tid = sel.threadId;
   const lessons = harness?.lessons || [];
+  const roi = harness?.roi || {
+    totalBlocked: 0,
+    enabledLessons: lessons.filter((l) => l.enabled !== false).length,
+    staleLessonIds: [],
+  };
   const events = [...(sel.events || [])].reverse().slice(0, 30);
 
   const hKey = `harness:${tid}`;
@@ -1352,14 +1827,33 @@ function renderHarnessTab(sel, harness) {
   const eKey = `events:${tid}`;
   const eOpen = isSectionExpanded(state, eKey, events.length > 0 && events.length <= 10);
 
+  const roiStrip = `
+    <div class="roi-strip">
+      <div class="roi-strip-copy">
+        <span>🛡 已累计为你拦截 <b>${roi.totalBlocked || 0}</b> 次历史同类错误</span>
+        <span class="pill">${roi.enabledLessons || 0} 条生效规则</span>
+        ${
+          (roi.staleLessonIds?.length || 0) > 0
+            ? `<span class="pill pill-warn">${roi.staleLessonIds.length} 条长期 0 触发，可归档</span>`
+            : ""
+        }
+      </div>
+      ${
+        harness?.cwd
+          ? `<button type="button" class="btn-ghost btn-xs" data-harness-action="sync_agents" title="将高置信度项目规则同步到仓库 AGENTS.md 受管区块">📄 同步到 AGENTS.md</button>`
+          : ""
+      }
+    </div>
+  `;
+
   const harnessCard = `
     <div class="card ${hOpen ? "open" : ""}">
       <button type="button" class="acc-toggle" data-acc-key="${esc(hKey)}" data-acc-default="true">
         <span class="acc-left">
           <span class="chev">▸</span>
-          <span>自学习错题本 Harness (${lessons.length})</span>
+          <span>自学习错题本 Harness 2.0 (${lessons.length})</span>
         </span>
-        <span class="acc-right">自动注入 + 硬拦截</span>
+        <span class="acc-right">语义路由 + 命令/路径/Diff 硬拦截</span>
       </button>
       ${
         hOpen
@@ -1371,9 +1865,16 @@ function renderHarnessTab(sel, harness) {
                   : lessons
                       .map((l) => {
                         const enabled = l.enabled !== false;
-                        const guardNote = l.guard
-                          ? `<span class="pill pill-warn">硬拦截</span>`
-                          : "";
+                        const guardPills = [];
+                        if (l.guard?.blockCommandRegex) {
+                          guardPills.push(`<span class="pill pill-warn">命令拦截</span>`);
+                        }
+                        if (l.guard?.forbidPaths?.length) {
+                          guardPills.push(`<span class="pill pill-warn">路径拦截</span>`);
+                        }
+                        if (l.guard?.forbidDiffRegex) {
+                          guardPills.push(`<span class="pill pill-danger">Diff硬拦截</span>`);
+                        }
                         return `
                           <div class="lesson-row" style="opacity:${enabled ? 1 : 0.5}">
                             <div class="lesson-head">
@@ -1381,8 +1882,10 @@ function renderHarnessTab(sel, harness) {
                                 <span class="pill">${esc(l.scope)}</span>
                                 <span class="pill">${esc(l.category)}</span>
                                 <span class="pill ${l.severity === "high" ? "pill-danger" : ""}">${esc(l.severity)}</span>
-                                ${guardNote}
-                                ${l.occurrences > 1 ? `<span class="pill">×${l.occurrences}</span>` : ""}
+                                ${guardPills.join("")}
+                                ${(l.blockedCount || 0) > 0 ? `<span class="pill pill-live">🛡 拦截 ×${l.blockedCount}</span>` : ""}
+                                ${l.occurrences > 1 ? `<span class="pill">出现 ×${l.occurrences}</span>` : ""}
+                                ${l.isStale ? `<span class="pill pill-warn">长期未触发</span>` : ""}
                               </div>
                               <div style="display:flex;gap:4px">
                                 <button type="button" class="btn-ghost btn-xs" data-harness-action="toggle" data-lesson-id="${esc(l.id)}" data-next-enabled="${!enabled}">${enabled ? "停用" : "启用"}</button>
@@ -1437,7 +1940,7 @@ function renderHarnessTab(sel, harness) {
     </div>
   `;
 
-  return `${harnessCard}${eventsCard}`;
+  return `${roiStrip}${harnessCard}${eventsCard}`;
 }
 
 async function pollOnce(manual = false, { force = false } = {}) {
@@ -1446,6 +1949,15 @@ async function pollOnce(manual = false, { force = false } = {}) {
 
   const myEpoch = state.selectionEpoch;
   const requestedThreadId = state.selectedThreadId || undefined;
+  const cachedHashForThread =
+    !manual && requestedThreadId && state.cachedDiffThreadId === requestedThreadId
+      ? state.cachedDiffHash || undefined
+      : undefined;
+  const lastSeq =
+    requestedThreadId && state.displayedThreadId === requestedThreadId
+      ? state.snapshot?.selected?.seq
+      : undefined;
+
   state.inFlightPolls += 1;
   try {
     const res = await app.callServerTool({
@@ -1453,6 +1965,9 @@ async function pollOnce(manual = false, { force = false } = {}) {
       arguments: {
         threadId: requestedThreadId,
         includeDiff: state.activeTab === "diff" || state.activeTab === "live",
+        lastDiffHash: cachedHashForThread,
+        lastSeq,
+        forceRefresh: manual,
       },
     });
     if (res?.structuredContent) {

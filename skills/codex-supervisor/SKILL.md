@@ -43,12 +43,12 @@ Examples:
 - Quickly read key entry points/interfaces so you can give Codex a crisp spec and explicit `allowedPaths`.
 
 ### 2. Start Session, Open Live Panel & Dispatch (Non-Blocking)
-1. Call `codex_session_start` (`cwd`, clear `name`, `mode: "balanced"`, `allowedPaths`, `useHarness: true` by default). Check `harnessApplied` to see which learned rules and runtime guards were automatically armed.
-2. Call `codex_dispatch` with clear goals, constraints, reusable helpers to prefer, and exact verification commands.
-3. Call `codex_open_monitor(threadId)` once after dispatching (or whenever the user asks to watch Codex) so Antigravity opens/focuses the embedded **Codex Live** side pane showing real-time reasoning, terminal output, diffs, approvals, and direct interrupt/steer controls.
+1. Call `codex_session_start` (`cwd`, clear `name`, `mode: "balanced"`, `allowedPaths`, `useHarness: true` by default; pass `worktree: true` when running parallel workers on the same repo to isolate them in `.codex-supervisor/worktrees/<slug>`). Check `harnessApplied` to see which contextually-routed rules and runtime guards (`blockCommandRegex`, `forbidPaths`, `forbidDiffRegex`) were automatically armed.
+2. Call `codex_dispatch` with clear goals, constraints, optional `images` (local screenshot paths) and `mentions` (key files so Codex skips blind searching), and exact verification commands. Every dispatch silently records a zero-intrusion git tree snapshot for atomic rollback.
+3. Call `codex_open_monitor(threadId)` once after dispatching (or whenever the user asks to watch Codex) so Antigravity opens/focuses the embedded **Codex Live** side pane.
 
-### 3. Quiet Checkpoint Watch Loop (`codex_watch`)
-Repeatedly call `codex_watch(threadId)` until the turn ends:
+### 3. Quiet Checkpoint Watch Loop (`codex_watch` — Single or Multiplexed)
+Repeatedly call `codex_watch(threadId)` — OR pass `codex_watch(threadIds: [id1, id2, ...])` to supervise multiple parallel Codex threads concurrently in one event loop without spawning extra watcher subagents — until turns finish:
 
 | `wakeReason` | What happened | How to respond |
 | :--- | :--- | :--- |
@@ -63,22 +63,24 @@ Repeatedly call `codex_watch(threadId)` until the turn ends:
 ### Intervention Strategy (Interrupt-First!)
 - **`codex_steer(threadId, message)` (Default: `strategy="interrupt"`)**: Immediately aborts any in-flight shell `exec` or active generation via `turn/interrupt` and dispatches your terse 2-part correction (`错因 + 怎么做`) on the same thread (preserving full history).
 - **`codex_steer(threadId, message, strategy="queue")`**: Uses native `turn/steer` (waits for the current `exec` command to finish). Use ONLY when an expensive command (e.g., GPU benchmark/compile) must NOT be aborted and you only want a follow-up note queued afterward.
-- **`codex_interrupt` / `codex_revert`**: Use `codex_interrupt` to stop without redirecting (or with `followUpPrompt`), and `codex_revert` when dead-end attempts polluted Codex's context.
+- **`codex_interrupt` / `codex_revert` / `codex_compact`**:
+  - Use `codex_interrupt` to stop without redirecting (or with `followUpPrompt`).
+  - Use `codex_revert(threadId, restoreFiles: true)` for atomic **code + conversation** rollback using the pre-turn git tree snapshot (preserves gitignored and pre-existing untracked files).
+  - Use `codex_compact(threadId)` when context fills >= 85% to compact in-place via `thread/compact/start` and re-anchor plan/scope/harness rules.
 
-### 4. Independent Verification & Acceptance
+### 4. Independent Verification, Blind Review & Worktree Merge
 Never trust self-reports blindly:
 1. Check real changes (`codex_inspect(section: "diff")` and/or `git status` / `git diff`).
-2. Confirm tests/lint/typecheck actually ran and passed.
-3. If gaps remain, send targeted review comments via `codex_dispatch` on the same thread.
+2. For non-trivial changes, run `codex_review(threadId, target: "uncommittedChanges", waitForResult: true)` to spawn an unbiased read-only blind reviewer returning structured JSON (`blockingBugs`, `missingEdgeCases`, `scopeViolations`).
+3. If the session used `worktree: true`, inspect and merge via `codex_worktree(threadId, action: "diff" | "merge" | "remove")`.
+4. Confirm tests/lint/typecheck actually ran and passed.
 
 ### 5. Post-Task Failure Harness Learning (Close the Loop!)
 Whenever a session had interventions (`learningSummary.suggestRecordLesson === true`), or when your final code review caught a non-trivial Codex mistake:
-1. Call `codex_harness_manage(action: "candidates", threadId)` to inspect all auto-captured failure signals (`loop_detected`, `scope_violation`, `approval_declined`, `supervisor_steered`, `supervisor_interrupted`, `stall_detected`).
-2. **Distill only reusable, high-signal lessons** (never save one-off typos or noisy raw logs!):
-   - Repo-specific convention/command/pitfall → `codex_harness_record(scope: "project", threadId, category, mistake, rule, severity, guard?)`
-   - Cross-project general Codex habit → `codex_harness_record(scope: "global", ...)`
-   - Whenever a mistake is deterministically detectable (e.g., wrong test runner command or forbidden legacy folder), include an executable `guard: { blockCommandRegex, forbidPaths }` so Watchdog physically prevents repeats!
-3. Periodically prune outdated rules with `codex_harness_manage(action: "list" | "disable" | "delete" | "promote")`.
+1. Call `codex_harness_manage(action: "candidates", threadId)` to inspect all auto-captured failure signals.
+2. **Distill only reusable, high-signal lessons**:
+   - Include executable guards when deterministic (`guard: { blockCommandRegex, forbidPaths, forbidDiffRegex }`). Recording automatically refreshes running Watchdogs and live-injects the rule via `thread/inject_items`.
+3. Optionally sync high-confidence project rules into `<cwd>/AGENTS.md` via `codex_harness_manage(action: "sync_agents_md")` so CLI users benefit too, and prune stale 0-hit rules periodically.
 
 ## Anti-Patterns to Avoid
 - **Do not disturb healthy runs**: Never send cosmetic `codex_steer` messages during a healthy `heartbeat`.

@@ -20,6 +20,10 @@ export function createMonitorUiState() {
     replyDrafts: new Map(),
     collapseOverrides: new Map(),
     lastPendingKey: "",
+    lastTabRenderKey: "",
+    cachedDiffThreadId: null,
+    cachedDiffHash: "",
+    cachedDiffText: "",
     hostCapabilities: {},
     pollTimer: null,
   };
@@ -95,6 +99,24 @@ export function acceptSnapshot(
     }
     // Selected thread was deleted/archived; fall back cleanly to daemon's selection
     state.selectedThreadId = snapThreadId;
+  }
+
+  // Rehydrate cached diff text on incremental `diffUnchanged: true` responses
+  if (snapshot.selected) {
+    if (
+      snapshot.selected.diffUnchanged &&
+      state.cachedDiffThreadId === snapThreadId
+    ) {
+      snapshot.selected.diff = state.cachedDiffText;
+    } else if (typeof snapshot.selected.diff === "string") {
+      state.cachedDiffThreadId = snapThreadId;
+      state.cachedDiffHash = snapshot.selected.diffHash || "";
+      state.cachedDiffText = snapshot.selected.diff;
+    }
+  } else {
+    state.cachedDiffThreadId = null;
+    state.cachedDiffHash = "";
+    state.cachedDiffText = "";
   }
 
   state.snapshot = snapshot;

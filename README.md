@@ -56,32 +56,37 @@ Every time Codex hits a loop, violates scope, gets an approval declined, or need
    - **Soft Harness (Prompt Injection)**: Top-ranked rules within a strict token/char budget are automatically injected into Codex's `developerInstructions`.
    - **Hard Harness (Runtime Watchdog Guard)**: Optional `guard: { blockCommandRegex, forbidPaths }` rules are compiled directly into Watchdog — physically intercepting Codex before it repeats a forbidden command or touches a forbidden path (and hot-applied to already running sessions!).
 
-## MCP Tools (12)
+## MCP Tools (16 model tools + 2 app-only UI endpoints)
 
 | Tool | Purpose |
 | :--- | :--- |
 | `codex_status` | Check `codex app-server` daemon connectivity, supervised sessions, defaults, and optionally daemon threads |
-| `codex_session_start` | Create a new supervised thread (auto-loading failure harness + `ask_supervisor` tool) or attach to an existing `threadId` |
-| `codex_dispatch` | Send a task prompt (`turn/start`) without blocking; returns `turnId` immediately |
-| `codex_watch` | Wait quietly for the next checkpoint (`plan_ready`, `approval_required`, `ask_supervisor`, `user_input`, `anomaly`/`stall_detected`, `turn_completed`, or 180s quiet `heartbeat`) |
-| `codex_steer` | **Interrupt-first course correction** (default `strategy="interrupt"`): kills any running `exec`/turn immediately via `turn/interrupt` and dispatches your correction on the same thread; pass `strategy="queue"` to wait for an in-flight command via native `turn/steer` |
+| `codex_session_start` | Create a new supervised thread (auto-loading contextually routed Harness 2.0 + `ask_supervisor`, optional `worktree: true` git sandbox & `autoCompact`) or attach to an existing `threadId` |
+| `codex_dispatch` | Send a task prompt with optional `images` (`localImage`), `mentions` (`mention`), and `outputSchema`; automatically records a zero-intrusion pre-turn git tree snapshot |
+| `codex_watch` | Wait quietly on a single `threadId` OR multiplex across multiple parallel `threadIds: [...]` via `Promise.race` |
+| `codex_steer` | **Interrupt-first course correction** (default `strategy="interrupt"`): kills any running `exec`/turn immediately via `turn/interrupt` and dispatches your correction on the same thread (supports `images`/`mentions`); pass `strategy="queue"` to wait via native `turn/steer` |
 | `codex_interrupt` | Hard interrupt (`turn/interrupt`), optionally dispatching a corrected `followUpPrompt` |
-| `codex_respond` | Approve/decline gated commands or file edits, answer `ask_supervisor`, or answer `requestUserInput` (with optional `steerAfter`) |
-| `codex_revert` | Roll back conversation history (`thread/revert`) or fork a clean branch (`thread/fork`) |
+| `codex_respond` | Approve (`accept`/`acceptForSession`) or decline gated commands/file edits, answer `ask_supervisor`, or answer `requestUserInput` |
+| `codex_revert` | Roll back conversation history (`thread/revert`) with optional **atomic workspace rollback** (`restoreFiles: true` from pre-turn git snapshot), or fork a clean branch (`fork: true`) |
+| `codex_compact` | Compact high-context threads in place via native `thread/compact/start` and re-anchor active plan, `allowedPaths`, and Harness rules |
+| `codex_review` | Launch an unbiased read-only blind reviewer (`structured` JSON `outputSchema` or native `review/start`) surfacing blocking bugs, missing edge cases, and scope violations |
+| `codex_worktree` | Inspect branch `diff`, `merge` back to the main branch, or `remove` an isolated session worktree |
 | `codex_inspect` | On-demand full diff, command logs, reasoning summaries, agent messages, events, or daemon thread history |
-| `codex_session_close` | Detach supervision (optionally interrupting or archiving the thread) |
-| `codex_harness_record` | Persist a distilled failure lesson (project or global) with optional executable `guard` (`blockCommandRegex`, `forbidPaths`) |
-| `codex_harness_manage` | Extract `candidates` from a session, `list`, `enable`/`disable`, `delete`, or `promote` project rules to global |
-| `codex_open_monitor` | Open or focus the embedded **Codex Live** panel in Antigravity's side pane (`aux_pane`) or left sidebar (`global`) |
+| `codex_session_close` | Detach supervision (optionally interrupting, archiving, or removing the worktree) |
+| `codex_harness_record` | Persist a distilled failure lesson with optional executable guards (`blockCommandRegex`, `forbidPaths`, `forbidDiffRegex`) and live `thread/inject_items` injection |
+| `codex_harness_manage` | Extract `candidates`, `list` rules with ROI blocked counts, `enable`/`disable`/`delete`/`promote`, or `sync_agents_md` into `<repo>/AGENTS.md` |
+| `codex_open_monitor` | Open or focus the embedded **Codex Live** bidirectional cockpit panel (`aux_pane` or `global`) |
 
 ## Embedded Antigravity Panel ("Codex Live")
 
 Built as a native Antigravity **MCP App** (`ui://codex-supervisor/monitor.html`) using `@modelcontextprotocol/ext-apps`:
 - Open from the side pane **`+` menu → Codex Live**, from the **left sidebar → Codex Live**, or automatically when the agent calls `codex_open_monitor`.
-- Click **`+ 新建会话`** in the top-left bar to launch a brand-new supervised Codex session directly on the shared `codex app-server` daemon (with live streaming, Watchdog, Harness injection, and zero writer-lock conflicts).
-- Automatically detects threads originated or writer-locked by **Codex Desktop** (`already has an active writer`) and offers 1-click **`⑂ Fork 接管` / `⑂ Fork 并发送`** via native `thread/fork` to branch the full conversation onto the shared daemon cleanly.
-- Streams real-time reasoning, plan checklist, collapsible terminal command outputs, Markdown tables with clickable local file links, per-file collapsible diffs, pending approval / `ask_supervisor` action cards, Watchdog events, and live Failure Harness rule toggles.
-- Includes a sticky bottom control bar to **⚡ Hard Interrupt & Redirect** or **Queue** instructions straight to Codex.
+- Click **`+ 新建会话`** in the top-left bar to launch a supervised Codex session on the shared daemon (with optional **🌿 Git Worktree isolation** and **🗜 Auto-Compact at ≥85%**).
+- Automatically detects threads originated or writer-locked by **Codex Desktop** (`already has an active writer`) and offers 1-click **`⑂ Fork 接管` / `⑂ Fork 并发送`** via native `thread/fork`.
+- **Bidirectional Antigravity Linkage**: attach diffs, command outputs, Watchdog alerts, or blind-review reports straight to your next chat message (`app.updateModelContext`), or hand off complex approvals/reviews to Antigravity in one click (`app.sendMessage`, automatically gated on `hostCapabilities`).
+- **Incremental & Copy-Safe Rendering**: uses `lastDiffHash` diff deduplication, a 2s actively-invalidated daemon thread cache, and selection-aware DOM updates so you can smoothly copy live terminal logs without poll flicker.
+- Includes one-click **`🔍 独立盲审`** (with structured findings & **`↩ 打回原线程修复`**), **`⏪ 回滚本轮`** (atomic code + conversation rollback), **`🗜 压缩`**, **`本会话放行` (`acceptForSession`)**, **`@文件 / 🖼 截图`** composer attachments, Worktree merge/cleanup controls, and a Harness 2.0 ROI bar with **`📄 同步到 AGENTS.md`**.
+- Bundles a conversation-isolated Antigravity **Stop Hook** ([hooks.json](hooks.json) + [scripts/stop-hook.mjs](scripts/stop-hook.mjs)) that gently reminds the owning conversation if a supervised thread is still running, awaiting approval, or ready for lesson distillation — without nagging unrelated windows.
 
 Rebuild the single-file UI bundle after editing `ui/src/*`:
 

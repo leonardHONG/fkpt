@@ -172,4 +172,43 @@ describe("Codex Live UI selection & stale-snapshot guard (Priority 1)", () => {
     assert.equal(lateOld.reason, "stale_epoch");
     assert.equal(state.displayedThreadId, "thr_forked");
   });
+
+  it("rehydrates cached diff text cleanly when incremental snapshot returns diffUnchanged=true", () => {
+    const threads = [{ id: "thr_1", name: "One" }];
+    const state = createMonitorUiState();
+
+    acceptSnapshot(
+      state,
+      {
+        selectedThreadId: "thr_1",
+        threads,
+        selected: {
+          threadId: "thr_1",
+          turnId: "t1",
+          diffHash: "abc123",
+          diffUnchanged: false,
+          diff: "diff --git a/x.js b/x.js\n+++ b/x.js\n+hello\n",
+        },
+      },
+      { epoch: state.selectionEpoch },
+    );
+    assert.equal(state.cachedDiffHash, "abc123");
+
+    acceptSnapshot(
+      state,
+      {
+        selectedThreadId: "thr_1",
+        threads,
+        selected: {
+          threadId: "thr_1",
+          turnId: "t1",
+          diffHash: "abc123",
+          diffUnchanged: true,
+          diff: "",
+        },
+      },
+      { epoch: state.selectionEpoch },
+    );
+    assert.match(state.snapshot.selected.diff, /\+hello/);
+  });
 });

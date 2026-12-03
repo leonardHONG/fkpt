@@ -111,6 +111,22 @@ export function jaccardSimilarity(a, b) {
   return union === 0 ? 0 : inter / union;
 }
 
+function sanitizeForbidDiffRegex(raw) {
+  if (!raw) return null;
+  const list = Array.isArray(raw) ? raw : [raw];
+  const cleaned = [];
+  for (const item of list) {
+    if (typeof item !== "string" || !item.trim()) continue;
+    const pattern = item.trim();
+    // Validate regex compiles cleanly
+    new RegExp(pattern, "i");
+    cleaned.push(pattern);
+  }
+  if (cleaned.length === 0) return null;
+  const unique = [...new Set(cleaned)];
+  return unique.length === 1 ? unique[0] : unique;
+}
+
 function sanitizeGuard(guard) {
   if (!guard || typeof guard !== "object") return null;
   const cleaned = {};
@@ -131,6 +147,11 @@ function sanitizeGuard(guard) {
     }
   }
 
+  const diffRegex = sanitizeForbidDiffRegex(guard.forbidDiffRegex);
+  if (diffRegex) {
+    cleaned.forbidDiffRegex = diffRegex;
+  }
+
   return Object.keys(cleaned).length > 0 ? cleaned : null;
 }
 
@@ -148,7 +169,57 @@ function mergeGuard(existingGuard, incomingGuard) {
   if (paths.length > 0) {
     merged.forbidPaths = [...new Set(paths)];
   }
+  const diffPatterns = [
+    ...(Array.isArray(a.forbidDiffRegex)
+      ? a.forbidDiffRegex
+      : a.forbidDiffRegex
+        ? [a.forbidDiffRegex]
+        : []),
+    ...(Array.isArray(b.forbidDiffRegex)
+      ? b.forbidDiffRegex
+      : b.forbidDiffRegex
+        ? [b.forbidDiffRegex]
+        : []),
+  ];
+  if (diffPatterns.length > 0) {
+    const uniqueDiff = [...new Set(diffPatterns)];
+    merged.forbidDiffRegex = uniqueDiff.length === 1 ? uniqueDiff[0] : uniqueDiff;
+  }
   return Object.keys(merged).length > 0 ? merged : null;
+}
+
+export function detectWorkspaceStackTags(cwd) {
+  if (!cwd) return [];
+  const resolved = path.resolve(cwd);
+  const tags = [];
+  const check = (rel, addTags) => {
+    try {
+      if (fs.existsSync(path.join(resolved, rel))) {
+        tags.push(...addTags);
+      }
+    } catch {
+      // ignore fs access errors
+    }
+  };
+  check("package.json", ["node", "javascript", "js", "npm"]);
+  check("tsconfig.json", ["typescript", "ts"]);
+  check("pyproject.toml", ["python", "py", "pytest"]);
+  check("requirements.txt", ["python", "py"]);
+  check("Cargo.toml", ["rust", "cargo"]);
+  check("go.mod", ["go", "golang"]);
+  check("Dockerfile", ["docker"]);
+  check("pom.xml", ["java", "maven"]);
+  return [...new Set(tags)];
+}
+
+export function isLessonStale(lesson, nowMs = Date.now(), staleDays = 30) {
+  if (!lesson || lesson.enabled === false) return false;
+  if ((lesson.blockedCount || 0) > 0) return false;
+  if ((lesson.occurrences || 1) > 1) return false;
+  const ts = Date.parse(lesson.lastSeenAt || lesson.createdAt || "") || 0;
+  if (!ts) return false;
+  const ageDays = (nowMs - ts) / 86400000;
+  return ageDays >= staleDays;
 }
 
 function higherSeverity(a, b) {
@@ -244,6 +315,8 @@ export class HarnessStore {
       guard: cleanGuard,
       severity: cleanSeverity,
       occurrences: 1,
+      blockedCount: 0,
+      lastBlockedAt: null,
       enabled: true,
       tags: cleanTags,
       source,
@@ -354,24 +427,213 @@ export class HarnessStore {
     };
   }
 
-  _scoreLesson(lesson) {
+  recordGuardHit({ lessonId, cwd = null }) {
+    if (!lessonId) return { updated: false, lessonId: null };
+    const targets = [];
+    if (cwd) targets.push(getProjectHarnessPath(cwd));
+    targets.push(this.globalPath);
+
+    for (const filePath of targets) {
+      if (!filePath || !fs.existsSync(filePath)) continue;
+      const store = readHarnessFile(filePath);
+      const lesson = store.lessons.find((l) => l.id === lessonId);
+      if (lesson) {
+        lesson.blockedCount = (lesson.blockedCount || 0) + 1;
+        lesson.lastBlockedAt = new Date().toISOString();
+        writeHarnessFile(filePath, store);
+        return {
+          updated: true,
+          lessonId,
+          blockedCount: lesson.blockedCount,
+          filePath,
+        };
+      }
+    }
+    return { updated: false, lessonId };
+  }
+
+  getRoiSummary({ cwd = null } = {}) {
+    const all = this.listLessons({ cwd, scope: "all", includeDisabled: true });
+    let totalBlocked = 0;
+    let enabledCount = 0;
+    let guardRuleCount = 0;
+    const staleLessonIds = [];
+
+    for (const l of all) {
+      totalBlocked += l.blockedCount || 0;
+      if (l.enabled !== false) {
+        enabledCount += 1;
+        if (l.guard) guardRuleCount += 1;
+        if (isLessonStale(l)) staleLessonIds.push(l.id);
+      }
+    }
+
+    return {
+      totalLessons: all.length,
+      enabledLessons: enabledCount,
+      guardRuleCount,
+      totalBlocked,
+      staleLessonIds,
+    };
+  }
+
+  syncToAgentsMd({
+    cwd,
+    minSeverity = "medium",
+    minOccurrences = 1,
+    includeGlobal = false,
+  } = {}) {
+    if (!cwd) throw new Error("cwd is required to sync lessons to AGENTS.md");
+    const minWeight = SEVERITY_WEIGHT[minSeverity] ?? 15;
+    const lessons = this.listLessons({
+      cwd,
+      scope: includeGlobal ? "all" : "project",
+      includeDisabled: false,
+    }).filter((l) => {
+      const w = SEVERITY_WEIGHT[l.severity] ?? 15;
+      const occ = l.occurrences || 1;
+      return w >= minWeight || occ >= Math.max(2, minOccurrences);
+    });
+
+    const START = "<!-- codex-supervisor:start -->";
+    const END = "<!-- codex-supervisor:end -->";
+    const agentsPath = path.join(path.resolve(cwd), "AGENTS.md");
+    const existed = fs.existsSync(agentsPath);
+    const existingText = existed ? fs.readFileSync(agentsPath, "utf8") : "";
+
+    const bodyLines = [
+      START,
+      "## Codex Supervisor Guardrails (Auto-Synced)",
+      "",
+      lessons.length > 0
+        ? "Verified project pitfalls & runtime guardrails (managed by `codex-supervisor`):"
+        : "_No high-confidence project rules synced yet._",
+      "",
+    ];
+    for (const l of lessons) {
+      const sev = String(l.severity || "medium").toUpperCase();
+      const cat = l.category || "pitfall";
+      const trig = l.trigger ? ` _(${l.trigger})_` : "";
+      const hits =
+        (l.blockedCount || 0) > 0 ? ` · blocked ${l.blockedCount}x` : "";
+      bodyLines.push(`- **[${sev}][${cat}]** ${l.rule}${trig}${hits}`);
+    }
+    bodyLines.push("", END);
+    const managedBlock = bodyLines.join("\n");
+
+    let nextContent;
+    const startIdx = existingText.indexOf(START);
+    const endIdx = existingText.indexOf(END);
+    if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
+      nextContent =
+        existingText.slice(0, startIdx) +
+        managedBlock +
+        existingText.slice(endIdx + END.length);
+    } else if (existingText.trim().length > 0) {
+      nextContent = `${existingText.trimEnd()}\n\n${managedBlock}\n`;
+    } else {
+      nextContent = `${managedBlock}\n`;
+    }
+
+    fs.writeFileSync(agentsPath, nextContent, "utf8");
+    return {
+      filePath: agentsPath,
+      created: !existed,
+      syncedCount: lessons.length,
+      lessonIds: lessons.map((l) => l.id),
+    };
+  }
+
+  _scoreLesson(lesson, context = null) {
     const sev = SEVERITY_WEIGHT[lesson.severity] ?? 15;
     const occ = Math.min(lesson.occurrences || 1, 10) * 4;
+    const blocked = Math.min(lesson.blockedCount || 0, 10) * 3;
     const scopeBonus = lesson.scope === "project" ? 12 : 0;
     const guardBonus = lesson.guard ? 6 : 0;
     const ts = Date.parse(lesson.lastSeenAt || lesson.createdAt || "") || 0;
     const ageDays = ts > 0 ? Math.max(0, (Date.now() - ts) / 86400000) : 30;
     const recencyBonus = Math.max(0, 10 - Math.floor(ageDays / 7));
-    return sev + occ + scopeBonus + guardBonus + recencyBonus;
+
+    let contextBonus = 0;
+    if (context) {
+      const allowed = context.allowedPaths || [];
+      const forbidPaths = lesson.guard?.forbidPaths || [];
+      if (allowed.length > 0 && forbidPaths.length > 0) {
+        const pathMatch = forbidPaths.some((fp) => {
+          const normFp = String(fp).replace(/^\.\//, "").replace(/\/+$/, "").toLowerCase();
+          return allowed.some((ap) => {
+            const normAp = String(ap).replace(/^\.\//, "").replace(/\/+$/, "").toLowerCase();
+            return (
+              normFp === normAp ||
+              normFp.startsWith(normAp + "/") ||
+              normAp.startsWith(normFp + "/")
+            );
+          });
+        });
+        if (pathMatch) contextBonus += 18;
+      }
+
+      const lessonTags = new Set(
+        (lesson.tags || []).map((t) => String(t).toLowerCase()),
+      );
+      if (context.stackTags?.length > 0 && lessonTags.size > 0) {
+        for (const st of context.stackTags) {
+          if (lessonTags.has(st)) {
+            contextBonus += 10;
+            break;
+          }
+        }
+      }
+
+      if (context.queryTokens && context.queryTokens.size > 0) {
+        const lessonBlob = `${lesson.trigger || ""} ${lesson.rule || ""} ${lesson.category || ""} ${(lesson.tags || []).join(" ")} ${(forbidPaths || []).join(" ")}`;
+        const lessonTokens = tokenSet(lessonBlob);
+        let hits = 0;
+        for (const tok of context.queryTokens) {
+          if (lessonTokens.has(tok) || lessonTags.has(tok)) hits += 1;
+        }
+        contextBonus += Math.min(24, hits * 6);
+      }
+    }
+
+    return sev + occ + blocked + scopeBonus + guardBonus + recencyBonus + contextBonus;
   }
 
   /**
    * Compile top-ranked project + global lessons into:
    *   1. A tight, token-budgeted developerInstructions block for Codex
    *   2. Executable runtime guards enforced directly by Watchdog
+   * Supports contextual routing by allowedPaths, prompt keywords, tags, and workspace stack.
    */
-  compileForSession(cwd, { maxRules = 15, maxChars = 2400 } = {}) {
-    const allEnabled = this.listLessons({ cwd, scope: "all", includeDisabled: false });
+  compileForSession(
+    cwd,
+    {
+      maxRules = 15,
+      maxChars = 2400,
+      allowedPaths = [],
+      prompt = "",
+      tags = [],
+    } = {},
+  ) {
+    const stackTags = detectWorkspaceStackTags(cwd);
+    const queryText = [
+      prompt || "",
+      ...(Array.isArray(allowedPaths) ? allowedPaths : []),
+      ...(Array.isArray(tags) ? tags : []),
+    ]
+      .join(" ")
+      .trim();
+    const queryTokens = queryText ? tokenSet(queryText) : new Set();
+    for (const st of stackTags) queryTokens.add(st);
+
+    const routingContext =
+      queryTokens.size > 0 || (allowedPaths && allowedPaths.length > 0)
+        ? { allowedPaths, stackTags, queryTokens }
+        : null;
+
+    const allEnabled = this.listLessons({ cwd, scope: "all", includeDisabled: false }).sort(
+      (a, b) => this._scoreLesson(b, routingContext) - this._scoreLesson(a, routingContext),
+    );
     const selected = [];
     const lines = [
       "## Learned Guardrails & Past Pitfalls (Auto-Loaded Harness)",
@@ -381,6 +643,7 @@ export class HarnessStore {
 
     const commandGuards = [];
     const forbidPathGuards = [];
+    const forbidDiffGuards = [];
 
     for (const lesson of allEnabled) {
       if (selected.length >= maxRules) break;
@@ -414,6 +677,18 @@ export class HarnessStore {
           });
         }
       }
+      if (lesson.guard?.forbidDiffRegex) {
+        const pats = Array.isArray(lesson.guard.forbidDiffRegex)
+          ? lesson.guard.forbidDiffRegex
+          : [lesson.guard.forbidDiffRegex];
+        for (const pat of pats) {
+          forbidDiffGuards.push({
+            lessonId: lesson.id,
+            rule: lesson.rule,
+            pattern: pat,
+          });
+        }
+      }
     }
 
     return {
@@ -422,6 +697,11 @@ export class HarnessStore {
       runtimeGuards: {
         commandGuards,
         forbidPathGuards,
+        forbidDiffGuards,
+      },
+      routing: {
+        stackTags,
+        routedByContext: Boolean(routingContext),
       },
       paths: {
         globalHarnessPath: this.globalPath,

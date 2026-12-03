@@ -1,6 +1,6 @@
 {
   "name": "codex-supervisor",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Antigravity plugin to direct, supervise, steer, interrupt, and live-monitor local OpenAI Codex CLI agents via codex app-server JSON-RPC 2.0.",
   "type": "module",
   "private": true,
@@ -10,7 +10,7 @@
   "scripts": {
     "start": "node ./server/index.mjs",
     "build:ui": "node ./ui/build.mjs",
-    "test": "node --test ./test/unix-ws.test.mjs ./test/watchdog.test.mjs ./test/harness.test.mjs ./test/ui-state.test.mjs ./test/mcp-protocol.test.mjs",
+    "test": "node --test ./test/unix-ws.test.mjs ./test/watchdog.test.mjs ./test/harness.test.mjs ./test/git-worktree.test.mjs ./test/stop-hook.test.mjs ./test/ui-state.test.mjs ./test/mcp-protocol.test.mjs",
     "test:live": "node --test ./test/live-e2e.test.mjs",
     "install:global": "./scripts/install-global.sh"
   },
