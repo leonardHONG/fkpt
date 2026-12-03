@@ -1,0 +1,155 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ENTRY = path.resolve(__dirname, "../server/index.mjs");
+
+function startMcpChild() {
+  const child = spawn(process.execPath, [ENTRY], {
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+
+  let buf = "";
+  const pending = new Map();
+
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => {
+    buf += chunk;
+    let idx;
+    while ((idx = buf.indexOf("\n")) !== -1) {
+      const line = buf.slice(0, idx).trim();
+      buf = buf.slice(idx + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (msg.id !== undefined && pending.has(msg.id)) {
+        const resolve = pending.get(msg.id);
+        pending.delete(msg.id);
+        resolve(msg);
+      }
+    }
+  });
+
+  let nextId = 1;
+  const rpc = (method, params = {}) => {
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error(`MCP RPC timeout on ${method}`)),
+        5000,
+      );
+      pending.set(id, (msg) => {
+        clearTimeout(timer);
+        resolve(msg);
+      });
+      child.stdin.write(
+        JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n",
+      );
+    });
+  };
+
+  const notify = (method, params = {}) => {
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
+  };
+
+  const stop = () => {
+    child.kill("SIGTERM");
+  };
+
+  return { child, rpc, notify, stop };
+}
+
+describe("MCP stdio server protocol", () => {
+  it("completes MCP handshake with resources capability, lists all 15 tools + MCP App metadata, and serves ui://codex-supervisor/monitor.html", async () => {
+    const mcp = startMcpChild();
+    try {
+      const init = await mcp.rpc("initialize", {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "test-harness", version: "0.0.1" },
+      });
+      assert.equal(init.result.protocolVersion, "2025-03-26");
+      assert.equal(init.result.serverInfo.name, "codex-supervisor");
+      assert.ok(init.result.capabilities.resources, "Expected resources capability");
+
+      mcp.notify("notifications/initialized");
+
+      const ping = await mcp.rpc("ping");
+      assert.deepEqual(ping.result, {});
+
+      const list = await mcp.rpc("tools/list");
+      const toolsByName = new Map(list.result.tools.map((t) => [t.name, t]));
+      assert.equal(toolsByName.size, 15);
+      for (const expected of [
+        "codex_status",
+        "codex_session_start",
+        "codex_dispatch",
+        "codex_watch",
+        "codex_steer",
+        "codex_interrupt",
+        "codex_respond",
+        "codex_revert",
+        "codex_inspect",
+        "codex_session_close",
+        "codex_harness_record",
+        "codex_harness_manage",
+        "codex_open_monitor",
+        "codex_ui_snapshot",
+        "codex_ui_action",
+      ]) {
+        assert.ok(toolsByName.has(expected), `Missing tool ${expected}`);
+      }
+
+      const openTool = toolsByName.get("codex_open_monitor");
+      assert.equal(
+        openTool._meta?.ui?.resourceUri,
+        "ui://codex-supervisor/monitor.html",
+      );
+      const entryTypes = (
+        openTool._meta?.["com.google.antigravity/ui"]?.entrypoints || []
+      ).map((e) => e.type);
+      assert.deepEqual(entryTypes, ["aux_pane", "global"]);
+
+      assert.deepEqual(
+        toolsByName.get("codex_ui_snapshot")._meta?.ui?.visibility,
+        ["app"],
+      );
+      assert.deepEqual(
+        toolsByName.get("codex_ui_action")._meta?.ui?.visibility,
+        ["app"],
+      );
+
+      // Verify MCP App UI resource list & read
+      const resList = await mcp.rpc("resources/list");
+      assert.equal(resList.result.resources.length, 1);
+      assert.equal(
+        resList.result.resources[0].uri,
+        "ui://codex-supervisor/monitor.html",
+      );
+      assert.equal(
+        resList.result.resources[0].mimeType,
+        "text/html;profile=mcp-app",
+      );
+
+      const resRead = await mcp.rpc("resources/read", {
+        uri: "ui://codex-supervisor/monitor.html",
+      });
+      assert.equal(resRead.result.contents.length, 1);
+      assert.equal(
+        resRead.result.contents[0].mimeType,
+        "text/html;profile=mcp-app",
+      );
+      assert.match(resRead.result.contents[0].text, /<title>Codex Live<\/title>/);
+
+      const badCall = await mcp.rpc("tools/call", {
+        name: "nonexistent_tool",
+        arguments: {},
+      });
+      assert.equal(badCall.result.isError, true);
+    } finally {
+      mcp.stop();
+    }
+  });
+});
