@@ -78,7 +78,9 @@ Every time Codex hits a loop, violates scope, gets an approval declined, or need
 
 Built as a native Antigravity **MCP App** (`ui://codex-supervisor/monitor.html`) using `@modelcontextprotocol/ext-apps`:
 - Open from the side pane **`+` menu → Codex Live**, from the **left sidebar → Codex Live**, or automatically when the agent calls `codex_open_monitor`.
-- Streams real-time reasoning, plan checklist, active/recent terminal command outputs, colorized unified diff (click any changed file to open it directly in Antigravity), pending approval / `ask_supervisor` action cards, Watchdog events, and Failure Harness rule toggles.
+- Click **`+ 新建会话`** in the top-left bar to launch a brand-new supervised Codex session directly on the shared `codex app-server` daemon (with live streaming, Watchdog, Harness injection, and zero writer-lock conflicts).
+- Automatically detects threads originated or writer-locked by **Codex Desktop** (`already has an active writer`) and offers 1-click **`⑂ Fork 接管` / `⑂ Fork 并发送`** via native `thread/fork` to branch the full conversation onto the shared daemon cleanly.
+- Streams real-time reasoning, plan checklist, collapsible terminal command outputs, Markdown tables with clickable local file links, per-file collapsible diffs, pending approval / `ask_supervisor` action cards, Watchdog events, and live Failure Harness rule toggles.
 - Includes a sticky bottom control bar to **⚡ Hard Interrupt & Redirect** or **Queue** instructions straight to Codex.
 
 Rebuild the single-file UI bundle after editing `ui/src/*`:

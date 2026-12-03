@@ -13,6 +13,7 @@ import {
 import {
   acceptSnapshot,
   beginThreadSwitch,
+  commitThreadRedirect,
   createMonitorUiState,
   getActionTarget,
   isSectionExpanded,
@@ -75,6 +76,7 @@ function buildStaticShell() {
             <span id="daemon-dot" class="dot dot-idle"></span>
             <span>Codex Live</span>
           </div>
+          <button id="btn-new-session" class="btn-primary btn-new-session" title="在共享守护进程上创建全新受监工 Codex 会话（自带实时流、随时硬打断，绝不撞桌面端锁）">+ 新建会话</button>
           <span id="daemon-pill" class="pill">连接中…</span>
           <span id="counts-pill" class="pill" style="display:none"></span>
         </div>
@@ -83,6 +85,56 @@ function buildStaticShell() {
           <button id="btn-refresh" class="btn-ghost" title="立即刷新">刷新</button>
         </div>
       </header>
+
+      <section id="new-session-drawer" class="new-session-drawer hidden" aria-label="新建 Codex 会话">
+        <div class="ns-header">
+          <div class="ns-title">
+            <span>新建受监工 Codex 会话</span>
+            <span class="ns-sub">共享守护进程 · 自带实时流 / Watchdog / 随时硬打断 · 不撞桌面端锁</span>
+          </div>
+          <button id="ns-close" type="button" class="btn-ghost btn-xs" title="关闭">✕</button>
+        </div>
+        <div class="ns-grid">
+          <div class="ns-field">
+            <label for="ns-cwd">工作目录 (cwd)</label>
+            <input id="ns-cwd" type="text" list="ns-cwd-list" placeholder="项目绝对路径，如 /path/to/repo" autocomplete="off" />
+            <datalist id="ns-cwd-list"></datalist>
+          </div>
+          <div class="ns-field">
+            <label for="ns-name">会话名称（可选）</label>
+            <input id="ns-name" type="text" placeholder="如：修复登录刷新逻辑" autocomplete="off" />
+          </div>
+        </div>
+        <div class="ns-grid-compact">
+          <div class="ns-field">
+            <label for="ns-mode">监工模式</label>
+            <select id="ns-mode">
+              <option value="balanced" selected>balanced · 均衡监工（推荐）</option>
+              <option value="strict">strict · 严格审批</option>
+              <option value="autonomous">autonomous · 自主执行</option>
+            </select>
+          </div>
+          <div class="ns-field">
+            <label for="ns-sandbox">沙盒权限</label>
+            <select id="ns-sandbox">
+              <option value="workspace-write" selected>workspace-write · 工作区可写</option>
+              <option value="read-only">read-only · 只读审查</option>
+              <option value="danger-full-access">danger-full-access · 完全访问</option>
+            </select>
+          </div>
+        </div>
+        <div class="ns-field">
+          <label for="ns-prompt">首条任务指令（可选）</label>
+          <textarea id="ns-prompt" placeholder="可选：创建后立即派发给 Codex 的任务（留空则创建待命会话，Cmd/Ctrl+Enter 提交）"></textarea>
+        </div>
+        <div class="ns-footer">
+          <span class="ns-hint">走 codex_session_start 通道，自动注入项目 Harness 错题本规则</span>
+          <div class="ns-actions">
+            <button id="ns-cancel" type="button" class="btn-ghost">取消</button>
+            <button id="ns-submit" type="button" class="btn-primary">创建并启动</button>
+          </div>
+        </div>
+      </section>
 
       <div class="compact-picker">
         <select id="compact-thread-select" aria-label="选择 Codex 会话"></select>
@@ -99,6 +151,7 @@ function buildStaticShell() {
 
         <main class="detail-pane">
           <div id="thread-header" class="thread-header"></div>
+          <div id="lock-banner-slot"></div>
           <div id="live-banner-slot"></div>
           <div id="pending-slot"></div>
           <nav class="tabs" id="tabs-bar">
@@ -124,6 +177,98 @@ function buildStaticShell() {
   `;
 
   // Wire static interactive controls ONCE so polling never destroys user input
+  const drawerEl = document.getElementById("new-session-drawer");
+  const nsCwdEl = document.getElementById("ns-cwd");
+  const nsNameEl = document.getElementById("ns-name");
+  const nsModeEl = document.getElementById("ns-mode");
+  const nsSandboxEl = document.getElementById("ns-sandbox");
+  const nsPromptEl = document.getElementById("ns-prompt");
+  const btnNewSession = document.getElementById("btn-new-session");
+
+  const closeNewSessionDrawer = (clearFields = false) => {
+    drawerEl.classList.add("hidden");
+    if (clearFields) {
+      nsNameEl.value = "";
+      nsPromptEl.value = "";
+    }
+  };
+
+  const openNewSessionDrawer = () => {
+    const defaultCwd =
+      state.snapshot?.selected?.cwd ||
+      state.snapshot?.workspaceDefaults?.defaultCwd ||
+      "";
+    if (!nsCwdEl.value.trim() && defaultCwd) {
+      nsCwdEl.value = defaultCwd;
+    }
+    drawerEl.classList.remove("hidden");
+    if (nsCwdEl.value.trim()) {
+      nsPromptEl.focus();
+    } else {
+      nsCwdEl.focus();
+    }
+  };
+
+  btnNewSession.addEventListener("click", () => {
+    if (drawerEl.classList.contains("hidden")) {
+      openNewSessionDrawer();
+    } else {
+      closeNewSessionDrawer(false);
+    }
+  });
+
+  document.getElementById("ns-close").addEventListener("click", () => {
+    closeNewSessionDrawer(false);
+  });
+  document.getElementById("ns-cancel").addEventListener("click", () => {
+    closeNewSessionDrawer(false);
+  });
+
+  const submitNewSession = async () => {
+    const cwd =
+      nsCwdEl.value.trim() ||
+      state.snapshot?.selected?.cwd ||
+      state.snapshot?.workspaceDefaults?.defaultCwd ||
+      "";
+    const name = nsNameEl.value.trim();
+    const mode = nsModeEl.value || "balanced";
+    const sandbox = nsSandboxEl.value || "workspace-write";
+    const prompt = nsPromptEl.value.trim();
+
+    await runUiAction(
+      {
+        action: "create_session",
+        cwd: cwd || undefined,
+        name: name || undefined,
+        mode,
+        sandbox,
+        prompt: prompt || undefined,
+      },
+      () => {
+        closeNewSessionDrawer(true);
+        state.activeTab = "live";
+        setToast(
+          prompt
+            ? "已创建共享守护进程会话并开始执行任务"
+            : "已创建共享守护进程会话（自带实时流与 Watchdog）",
+          "ok",
+        );
+      },
+      { redirectToReturnedThread: true },
+    );
+  };
+
+  document.getElementById("ns-submit").addEventListener("click", submitNewSession);
+  drawerEl.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      closeNewSessionDrawer(false);
+    } else if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+      ev.preventDefault();
+      submitNewSession();
+    }
+  });
+
   document.getElementById("btn-live-toggle").addEventListener("click", () => {
     state.livePolling = !state.livePolling;
     updateTopbarControls();
@@ -160,6 +305,28 @@ function buildStaticShell() {
   });
 
   const input = document.getElementById("steer-input");
+
+  const forkThread = async (threadId, message = "") => {
+    await runUiAction(
+      {
+        action: "fork",
+        threadId,
+        message: message || undefined,
+      },
+      () => {
+        if (message) input.value = "";
+        state.activeTab = "live";
+        setToast(
+          message
+            ? "⑂ 已基于完整上下文 Fork 到共享守护进程并发送指令"
+            : "⑂ 已基于完整上下文 Fork 到共享守护进程并接管实时流",
+          "ok",
+        );
+      },
+      { redirectToReturnedThread: true },
+    );
+  };
+
   const sendSteer = async (strategy) => {
     const message = input.value.trim();
     const target = getActionTarget(state);
@@ -172,6 +339,10 @@ function buildStaticShell() {
     }
     if (!message) {
       setToast("请输入要发给 Codex 的指令", "err");
+      return;
+    }
+    if (state.snapshot?.selected?.writerLocked) {
+      await forkThread(target.threadId, message);
       return;
     }
     await runUiAction(
@@ -193,6 +364,10 @@ function buildStaticShell() {
       },
     );
   };
+
+  input.addEventListener("input", () => {
+    updateForkBannerButtonLabel();
+  });
 
   document
     .getElementById("btn-steer-interrupt")
@@ -235,6 +410,25 @@ function buildStaticShell() {
     } else if (action === "detach") {
       await runUiAction({ action: "detach", threadId }, () =>
         setToast("已解除监工附着", "ok"),
+      );
+    } else if (action === "fork") {
+      await forkThread(threadId, input.value.trim());
+    }
+  });
+
+  document.getElementById("lock-banner-slot").addEventListener("click", async (ev) => {
+    const btn = ev.target.closest("button[data-action]");
+    if (!btn || btn.disabled) return;
+    const target = getActionTarget(state);
+    const threadId = btn.dataset.threadId || target.threadId;
+    if (!target.ready || !threadId || threadId !== target.threadId) return;
+
+    const action = btn.dataset.action;
+    if (action === "fork") {
+      await forkThread(threadId, input.value.trim());
+    } else if (action === "attach") {
+      await runUiAction({ action: "attach", threadId }, () =>
+        setToast("已解除锁定并接管实时流", "ok"),
       );
     }
   });
@@ -377,7 +571,7 @@ async function openFileInHost(filePath) {
   }
 }
 
-async function runUiAction(args, onOk) {
+async function runUiAction(args, onOk, opts = {}) {
   if (state.actionBusy) return;
   const actionEpoch = state.selectionEpoch;
   state.actionBusy = true;
@@ -391,16 +585,40 @@ async function runUiAction(args, onOk) {
     if (res?.isError) {
       const msg = res.content?.[0]?.text || "操作失败";
       setToast(msg, "err");
-    } else {
-      const snap = res?.structuredContent?.snapshot;
+      return;
+    }
+
+    const actionResult = res?.structuredContent?.actionResult;
+    const snap = res?.structuredContent?.snapshot;
+
+    if (actionResult && actionResult.ok === false) {
       if (snap) {
         applySnapshot(snap, {
           epoch: actionEpoch,
           requestedThreadId: args.threadId,
         });
       }
-      if (onOk) onOk(res?.structuredContent?.actionResult);
+      setToast(
+        actionResult.error || "操作未能完成",
+        actionResult.code === "WRITER_LOCKED" ? "warn" : "err",
+      );
+      return;
     }
+
+    if (opts.redirectToReturnedThread && actionResult?.threadId) {
+      const redirected = commitThreadRedirect(state, actionResult.threadId, snap, {
+        epoch: actionEpoch,
+      });
+      if (redirected.accepted) {
+        renderAll();
+      }
+    } else if (snap) {
+      applySnapshot(snap, {
+        epoch: actionEpoch,
+        requestedThreadId: args.threadId,
+      });
+    }
+    if (onOk) onOk(actionResult);
   } catch (err) {
     setToast(err?.message || String(err), "err");
   } finally {
@@ -417,12 +635,35 @@ function applySnapshot(snapshot, meta = {}) {
   return true;
 }
 
+function updateForkBannerButtonLabel() {
+  const input = document.getElementById("steer-input");
+  const hasDraft = Boolean(input && input.value.trim());
+  const text = hasDraft ? "⑂ Fork 并发送" : "⑂ Fork 接管";
+  for (const btn of document.querySelectorAll("[data-fork-label]")) {
+    btn.textContent = text;
+  }
+}
+
 function updateComposerState() {
   const target = getActionTarget(state);
   const btnInt = document.getElementById("btn-steer-interrupt");
   const btnQ = document.getElementById("btn-steer-queue");
-  if (btnInt) btnInt.disabled = !target.ready;
-  if (btnQ) btnQ.disabled = !target.ready;
+  const btnNs = document.getElementById("ns-submit");
+  const isLocked = Boolean(state.snapshot?.selected?.writerLocked);
+  if (btnInt) {
+    btnInt.disabled = !target.ready;
+    btnInt.textContent = isLocked ? "⑂ Fork 并发送" : "⚡ 打断并发送";
+    btnInt.title = isLocked
+      ? "基于当前会话完整上下文在共享守护进程中 Fork 新会话并立即发送"
+      : "立即打断正在跑的命令并发送";
+  }
+  if (btnQ) {
+    btnQ.disabled = !target.ready || isLocked;
+    btnQ.style.display = isLocked ? "none" : "";
+  }
+  if (btnNs) {
+    btnNs.disabled = state.actionBusy;
+  }
 }
 
 function updateTopbarControls() {
@@ -474,8 +715,20 @@ function renderAll() {
     countsPill.style.display = "none";
   }
 
+  renderRecentCwdOptions(snap);
   renderThreadLists(snap);
   renderSelectedThread(snap);
+}
+
+let lastCwdDatalistKey = "";
+function renderRecentCwdOptions(snap) {
+  const dl = document.getElementById("ns-cwd-list");
+  if (!dl) return;
+  const cwds = snap?.workspaceDefaults?.recentCwds || [];
+  const key = cwds.join("\n");
+  if (key === lastCwdDatalistKey) return;
+  lastCwdDatalistKey = key;
+  dl.innerHTML = cwds.map((dir) => `<option value="${esc(dir)}"></option>`).join("");
 }
 
 function renderThreadLists(snap) {
@@ -489,14 +742,14 @@ function renderThreadLists(snap) {
   const listEl = document.getElementById("thread-list");
   if (listEl) {
     if (threads.length === 0) {
-      listEl.innerHTML = `<div class="empty-state">暂无 Codex 会话</div>`;
+      listEl.innerHTML = `<div class="empty-state">暂无 Codex 会话，点左上角「+ 新建会话」立即开始</div>`;
     } else {
       listEl.innerHTML = threads
         .map((t) => {
           const active = t.id === selectedId ? "active" : "";
           const running = isRunningStatus(t.status);
           const dotCls =
-            t.pendingCount > 0
+            t.pendingCount > 0 || t.writerLocked
               ? "dot dot-warn"
               : running
                 ? "dot dot-pulse"
@@ -507,7 +760,9 @@ function renderThreadLists(snap) {
           const tags = [];
           if (t.pendingCount > 0) tags.push(`审批 ${t.pendingCount}`);
           else if (running) tags.push("运行中");
-          if (t.supervised) tags.push("监工");
+          if (t.writerLocked) tags.push("🔒 锁定");
+          else if (t.supervised) tags.push("监工");
+          else if (t.desktopOwned) tags.push("Desktop");
           return `
             <button class="thread-item ${active}" data-thread-id="${esc(t.id)}">
               <div class="thread-item-title">
@@ -531,8 +786,15 @@ function renderThreadLists(snap) {
     selectEl.innerHTML = threads
       .map((t) => {
         const running = isRunningStatus(t.status);
-        const prefix =
-          t.pendingCount > 0 ? "⚠ " : running ? "● " : t.supervised ? "◎ " : "";
+        const prefix = t.writerLocked
+          ? "🔒 "
+          : t.pendingCount > 0
+            ? "⚠ "
+            : running
+              ? "● "
+              : t.supervised
+                ? "◎ "
+                : "";
         const label = `${prefix}${t.name || t.preview || t.id.slice(0, 10)}${t.cwd ? ` (${shortCwd(t.cwd)})` : ""}`;
         return `<option value="${esc(t.id)}" ${t.id === selectedId ? "selected" : ""}>${esc(label)}</option>`;
       })
@@ -543,6 +805,7 @@ function renderThreadLists(snap) {
 function renderSelectedThread(snap) {
   const sel = snap.selected;
   const headerEl = document.getElementById("thread-header");
+  const lockSlot = document.getElementById("lock-banner-slot");
   const liveSlot = document.getElementById("live-banner-slot");
   const pendingSlot = document.getElementById("pending-slot");
   const tabBody = document.getElementById("tab-body");
@@ -567,9 +830,10 @@ function renderSelectedThread(snap) {
   if (!sel) {
     updateComposerState();
     headerEl.innerHTML = `<div class="thread-title">未选择会话</div>`;
+    lockSlot.innerHTML = "";
     liveSlot.innerHTML = "";
     pendingSlot.innerHTML = "";
-    tabBody.innerHTML = `<div class="empty-state">在 Antigravity 中让我派活给 Codex，或在左侧选择任一本地守护进程会话，即可在此实时围观思考流、终端输出和代码 Diff。</div>`;
+    tabBody.innerHTML = `<div class="empty-state">点左上角「+ 新建会话」在共享守护进程启动新任务，或在左侧选择任一会话，即可实时围观思考流、终端输出和代码 Diff。</div>`;
     return;
   }
 
@@ -596,20 +860,42 @@ function renderSelectedThread(snap) {
   const actionsReady = getActionTarget(state).ready;
   const disabledAttr = actionsReady ? "" : "disabled";
   const boundAttrs = `data-thread-id="${esc(sel.threadId)}" data-turn-id="${esc(sel.turnId || "")}"`;
+  const hasComposerDraft = Boolean(
+    document.getElementById("steer-input")?.value?.trim(),
+  );
+  const forkBtnText = hasComposerDraft ? "⑂ Fork 并发送" : "⑂ Fork 接管";
   updateComposerState();
+
+  let primaryActionsHtml = "";
+  if (sel.canAttach) {
+    if (sel.writerLocked) {
+      primaryActionsHtml = `
+        <button class="btn-primary" data-action="fork" data-fork-label="1" ${boundAttrs} ${disabledAttr} title="基于当前会话完整上下文在共享守护进程中分叉接管">${esc(forkBtnText)}</button>
+      `;
+    } else if (sel.desktopOwned) {
+      primaryActionsHtml = `
+        <button class="btn-primary" data-action="fork" data-fork-label="1" ${boundAttrs} ${disabledAttr} title="基于完整历史分叉到共享守护进程，避免桌面端写锁冲突">${esc(forkBtnText)}</button>
+        <button class="btn-ghost" data-action="attach" ${boundAttrs} ${disabledAttr} title="直接尝试接管原会话实时流（若桌面端未锁定）">接管实时流</button>
+      `;
+    } else {
+      primaryActionsHtml = `
+        <button class="btn-primary" data-action="attach" ${boundAttrs} ${disabledAttr} title="订阅该会话的实时增量流并启用 Watchdog">接管实时流</button>
+      `;
+    }
+  } else {
+    primaryActionsHtml = `
+      <button class="btn-ghost" data-action="detach" ${boundAttrs} ${disabledAttr} title="解除监工附着">解除监工</button>
+    `;
+  }
 
   headerEl.innerHTML = `
     <div class="thread-header-row">
       <div class="thread-title" title="${esc(sel.name || sel.threadId)}">${esc(sel.name || sel.threadId)}</div>
       <div class="thread-actions">
         ${state.switching ? `<span class="pill pill-warn">切换中…</span>` : ""}
+        ${primaryActionsHtml}
         ${
-          sel.canAttach
-            ? `<button class="btn-primary" data-action="attach" ${boundAttrs} ${disabledAttr} title="订阅该会话的实时增量流并启用 Watchdog">接管实时流</button>`
-            : `<button class="btn-ghost" data-action="detach" ${boundAttrs} ${disabledAttr} title="解除监工附着">解除监工</button>`
-        }
-        ${
-          running
+          running && !sel.writerLocked
             ? `<button class="btn-danger" data-action="interrupt" ${boundAttrs} ${disabledAttr} title="立即掐断正在跑的命令与回合">■ 硬打断</button>`
             : ""
         }
@@ -618,12 +904,44 @@ function renderSelectedThread(snap) {
     <div class="thread-badges">
       <span class="${statusPillCls}">${esc(statusText)}</span>
       ${sel.source === "supervised" ? `<span class="pill pill-live">监工 · ${esc(sel.mode || "balanced")}</span>` : `<span class="pill">守护进程旁观</span>`}
+      ${sel.writerLocked ? `<span class="pill pill-warn">🔒 桌面端锁定</span>` : sel.desktopOwned ? `<span class="pill">Codex Desktop</span>` : ""}
+      ${sel.forkedFromId ? `<span class="pill" title="分叉自 ${esc(sel.forkedFromId)}">⑂ Fork</span>` : ""}
       ${sel.model ? `<span class="pill">${esc(sel.model)}</span>` : ""}
       ${sel.cwd ? `<span class="pill" title="${esc(sel.cwd)}">${esc(shortCwd(sel.cwd))}</span>` : ""}
       ${diffAdded || diffRemoved ? `<span class="pill">+${diffAdded} / -${diffRemoved}</span>` : ""}
       ${ctxPct != null ? `<span class="pill ${ctxPct >= 85 ? "pill-danger" : ""}">Ctx ${ctxPct}%</span>` : ""}
     </div>
   `;
+
+  // Desktop writer-lock / fork banner
+  if (sel.writerLocked) {
+    lockSlot.innerHTML = `
+      <div class="lock-banner">
+        <div class="lock-banner-copy">
+          <div class="lock-banner-title">🔒 该会话正被 Codex Desktop 占用写锁</div>
+          <div class="lock-banner-desc">无法直接向原会话写入或打断。点右侧即可基于完整上下文在共享守护进程中分叉接管（带实时流与 Watchdog）。</div>
+        </div>
+        <div class="lock-banner-actions">
+          <button id="btn-lock-fork" class="btn-primary" data-action="fork" data-fork-label="1" ${boundAttrs} ${disabledAttr}>${esc(forkBtnText)}</button>
+          <button class="btn-ghost" data-action="attach" ${boundAttrs} ${disabledAttr} title="若已在桌面端关闭该会话，可重试直接接管">重试接管</button>
+        </div>
+      </div>
+    `;
+  } else if (sel.desktopOwned) {
+    lockSlot.innerHTML = `
+      <div class="lock-banner info">
+        <div class="lock-banner-copy">
+          <div class="lock-banner-title">🖥 来自 Codex Desktop 的会话</div>
+          <div class="lock-banner-desc">若桌面端当前打开了该会话，直接写入会触发写锁冲突；推荐点「Fork 接管」基于完整上下文在共享守护进程继续。</div>
+        </div>
+        <div class="lock-banner-actions">
+          <button id="btn-lock-fork" class="btn-primary" data-action="fork" data-fork-label="1" ${boundAttrs} ${disabledAttr}>${esc(forkBtnText)}</button>
+        </div>
+      </div>
+    `;
+  } else {
+    lockSlot.innerHTML = "";
+  }
 
   // Live banner when actively running
   if (running) {

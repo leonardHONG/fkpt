@@ -667,4 +667,178 @@ describe("SupervisorService end-to-end state machine", () => {
       ),
     );
   });
+
+  it("executeUiAction create_session starts a supervised shared-daemon session with optional initial prompt", async () => {
+    const client = new MockCodexClient();
+    client.rpcHandlers.set("thread/loaded/list", () => ({ data: ["thr_new"] }));
+    client.rpcHandlers.set("thread/list", () => ({
+      data: [
+        {
+          id: "thr_new",
+          name: "New Supervised Task",
+          cwd: "/repo-new",
+          model: "gpt-5.4",
+          originator: "codex-supervisor",
+          status: { type: "active" },
+          updatedAt: 3000,
+        },
+      ],
+    }));
+    client.rpcHandlers.set("thread/start", (params) => ({
+      thread: {
+        id: "thr_new",
+        cwd: params.cwd,
+        originator: "codex-supervisor",
+      },
+      cwd: params.cwd,
+      model: params.model || "gpt-5.4",
+      approvalPolicy: params.approvalPolicy,
+    }));
+    client.rpcHandlers.set("turn/start", () => ({
+      turn: { id: "turn_init_1", status: "inProgress" },
+    }));
+
+    const svc = new SupervisorService({ client, defaultMode: "balanced" });
+    const res = await svc.executeUiAction({
+      action: "create_session",
+      cwd: "/repo-new",
+      name: "New Supervised Task",
+      mode: "balanced",
+      sandbox: "workspace-write",
+      prompt: "Implement health endpoint",
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.action, "create_session");
+    assert.equal(res.threadId, "thr_new");
+    assert.equal(res.result.dispatched.turnId, "turn_init_1");
+
+    const startReq = client.requests.find((r) => r.method === "thread/start");
+    assert.ok(startReq, "Expected thread/start RPC");
+    assert.equal(startReq.params.threadSource, "user");
+    assert.equal(startReq.params.sessionStartSource, "startup");
+    assert.equal(startReq.params.dynamicTools[0].name, "ask_supervisor");
+
+    const snap = await svc.getMonitorSnapshot({ threadId: res.threadId });
+    assert.equal(snap.selected.threadId, "thr_new");
+    assert.equal(snap.selected.source, "supervised");
+    assert.equal(snap.selected.writerLocked, false);
+    assert.equal(snap.workspaceDefaults.defaultCwd, "/repo-new");
+    assert.ok(snap.workspaceDefaults.recentCwds.includes("/repo-new"));
+  });
+
+  it("detects Codex Desktop writer locks cleanly and forks onto the shared daemon with full context + message dispatch", async () => {
+    const client = new MockCodexClient();
+    const daemonThreads = [
+      {
+        id: "thr_desk",
+        name: "Desktop Thread",
+        cwd: "/repo-desk",
+        model: "gpt-5.4",
+        originator: "Codex Desktop",
+        status: { type: "notLoaded" },
+        updatedAt: 4000,
+      },
+    ];
+    const loadedIds = [];
+
+    client.rpcHandlers.set("thread/loaded/list", () => ({ data: loadedIds }));
+    client.rpcHandlers.set("thread/list", () => ({ data: daemonThreads }));
+    client.rpcHandlers.set("thread/read", ({ threadId }) => ({
+      thread: daemonThreads.find((t) => t.id === threadId) || { id: threadId },
+    }));
+    client.rpcHandlers.set("thread/turns/list", ({ threadId }) => ({
+      data: [
+        {
+          id: `${threadId}_turn_prev`,
+          status: "completed",
+          items: [
+            {
+              id: "msg_prev",
+              type: "agentMessage",
+              text: "Previous context summary from Desktop.",
+            },
+          ],
+        },
+      ],
+    }));
+    client.rpcHandlers.set("thread/resume", ({ threadId }) => {
+      throw new Error(
+        `Codex RPC error on thread/resume (-32600): thread ${threadId} already has an active writer`,
+      );
+    });
+    client.rpcHandlers.set("thread/fork", (params) => {
+      const forked = {
+        id: "thr_forked",
+        name: null,
+        cwd: params.cwd,
+        model: params.model || "gpt-5.4",
+        originator: "codex-supervisor",
+        forkedFromId: params.threadId,
+        status: { type: "idle" },
+        updatedAt: 5000,
+      };
+      daemonThreads.unshift(forked);
+      loadedIds.push("thr_forked");
+      return { thread: forked, cwd: params.cwd, model: forked.model };
+    });
+    client.rpcHandlers.set("turn/start", () => ({
+      turn: { id: "turn_fork_1", status: "inProgress" },
+    }));
+
+    const svc = new SupervisorService({ client, defaultMode: "balanced" });
+
+    // 1. Before any write attempt, Desktop passive thread is flagged desktopOwned=true
+    const snapBefore = await svc.getMonitorSnapshot({ threadId: "thr_desk" });
+    assert.equal(snapBefore.selected.desktopOwned, true);
+    assert.equal(snapBefore.selected.writerLocked, false);
+
+    // 2. Trying to steer returns structured WRITER_LOCKED instead of throwing raw RPC JSON
+    const lockedRes = await svc.executeUiAction({
+      action: "steer",
+      threadId: "thr_desk",
+      message: "Continue refactoring auth",
+    });
+    assert.equal(lockedRes.ok, false);
+    assert.equal(lockedRes.code, "WRITER_LOCKED");
+    assert.equal(lockedRes.writerLocked, true);
+    assert.equal(lockedRes.canFork, true);
+    assert.equal(lockedRes.pendingMessage, "Continue refactoring auth");
+
+    // 3. Subsequent snapshot marks thr_desk as writerLocked=true
+    const snapLocked = await svc.getMonitorSnapshot({ threadId: "thr_desk" });
+    assert.equal(snapLocked.selected.writerLocked, true);
+    assert.equal(
+      snapLocked.threads.find((t) => t.id === "thr_desk").writerLocked,
+      true,
+    );
+
+    // 4. One-click Fork 并发送 forks onto shared daemon, names it, attaches Watchdog, and dispatches message
+    const forkRes = await svc.executeUiAction({
+      action: "fork",
+      threadId: "thr_desk",
+      message: "Continue refactoring auth",
+    });
+    assert.equal(forkRes.ok, true);
+    assert.equal(forkRes.action, "fork");
+    assert.equal(forkRes.threadId, "thr_forked");
+    assert.equal(forkRes.result.originalThreadId, "thr_desk");
+    assert.equal(forkRes.result.dispatched.turnId, "turn_fork_1");
+
+    const forkReq = client.requests.find((r) => r.method === "thread/fork");
+    assert.ok(forkReq, "Expected thread/fork RPC");
+    assert.equal(forkReq.params.threadId, "thr_desk");
+    assert.equal(forkReq.params.threadSource, "user");
+
+    const nameReq = client.requests.find(
+      (r) => r.method === "thread/name/set" && r.params.threadId === "thr_forked",
+    );
+    assert.equal(nameReq?.params?.name, "Desktop Thread (fork)");
+
+    const snapForked = await svc.getMonitorSnapshot({ threadId: "thr_forked" });
+    assert.equal(snapForked.selected.source, "supervised");
+    assert.equal(snapForked.selected.writerLocked, false);
+    assert.equal(snapForked.selected.forkedFromId, "thr_desk");
+    assert.equal(snapForked.selected.agentMessages[0].text, "Previous context summary from Desktop.");
+  });
 });

@@ -8,6 +8,7 @@ import {
 import {
   acceptSnapshot,
   beginThreadSwitch,
+  commitThreadRedirect,
   createMonitorUiState,
   getActionTarget,
   isSectionExpanded,
@@ -130,5 +131,45 @@ describe("Codex Live UI selection & stale-snapshot guard (Priority 1)", () => {
     assert.equal(sections[1].file, "b.js");
     assert.equal(sections[1].added, 1);
     assert.equal(sections[1].removed, 1);
+  });
+
+  it("commits thread redirect cleanly on create_session / fork and invalidates stale polls for the old thread", () => {
+    const oldThreads = [{ id: "thr_desk", name: "Desktop" }];
+    const newThreads = [
+      { id: "thr_forked", name: "Desktop (fork)" },
+      { id: "thr_desk", name: "Desktop" },
+    ];
+    const state = createMonitorUiState();
+
+    // Load locked Desktop thread first
+    acceptSnapshot(state, makeSnapshot("thr_desk", "turn_0", oldThreads), {
+      epoch: state.selectionEpoch,
+    });
+    const oldEpoch = state.selectionEpoch;
+
+    // Fork returns thr_forked with a fresh snapshot
+    const redirected = commitThreadRedirect(
+      state,
+      "thr_forked",
+      makeSnapshot("thr_forked", "turn_fork_1", newThreads),
+      { epoch: oldEpoch },
+    );
+    assert.equal(redirected.accepted, true);
+    assert.equal(state.selectedThreadId, "thr_forked");
+    assert.deepEqual(getActionTarget(state), {
+      ready: true,
+      threadId: "thr_forked",
+      turnId: "turn_fork_1",
+    });
+
+    // Late poll from oldEpoch for thr_desk MUST be dropped!
+    const lateOld = acceptSnapshot(
+      state,
+      makeSnapshot("thr_desk", "turn_0", newThreads),
+      { epoch: oldEpoch, requestedThreadId: "thr_desk" },
+    );
+    assert.equal(lateOld.accepted, false);
+    assert.equal(lateOld.reason, "stale_epoch");
+    assert.equal(state.displayedThreadId, "thr_forked");
   });
 });

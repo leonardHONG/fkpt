@@ -583,7 +583,7 @@ export const TOOL_DEFINITIONS = [
     name: "codex_ui_action",
     title: "Codex Live UI Action",
     description:
-      "App-only endpoint allowing the embedded Codex Live panel to interrupt, steer, attach, respond to approvals/ask_supervisor, or manage harness rules directly.",
+      "App-only endpoint allowing the embedded Codex Live panel to create supervised sessions, fork desktop-locked threads, interrupt, steer, attach, respond to approvals/ask_supervisor, or manage harness rules directly.",
     _meta: {
       ui: {
         visibility: ["app"],
@@ -596,6 +596,8 @@ export const TOOL_DEFINITIONS = [
         action: {
           type: "string",
           enum: [
+            "create_session",
+            "fork",
             "attach",
             "detach",
             "interrupt",
@@ -607,8 +609,19 @@ export const TOOL_DEFINITIONS = [
         },
         threadId: { type: "string" },
         turnId: { type: "string" },
+        name: { type: "string" },
+        prompt: { type: "string" },
         message: { type: "string" },
         strategy: { type: "string", enum: ["interrupt", "queue"] },
+        sandbox: {
+          type: "string",
+          enum: ["read-only", "workspace-write", "danger-full-access"],
+        },
+        model: { type: "string" },
+        allowedPaths: {
+          type: "array",
+          items: { type: "string" },
+        },
         requestId: { type: "string" },
         decision: {
           type: "string",
@@ -677,7 +690,7 @@ export async function dispatchToolCall(service, name, args) {
     case "codex_ui_action": {
       const actionResult = await service.executeUiAction(args);
       const snapshot = await service.getMonitorSnapshot({
-        threadId: args?.threadId || null,
+        threadId: actionResult?.threadId || args?.threadId || null,
       });
       return {
         __mcpResult: true,

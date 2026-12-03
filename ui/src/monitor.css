@@ -196,6 +196,197 @@ button:disabled {
   font-weight: 600;
 }
 
+.btn-warn {
+  background: var(--warn-bg);
+  color: var(--warn);
+  border-color: rgba(217, 119, 6, 0.35);
+  font-weight: 600;
+}
+
+.btn-warn:hover:not(:disabled) {
+  background: var(--warn);
+  color: var(--fg-inv);
+  border-color: transparent;
+}
+
+.btn-new-session {
+  padding: 4px 10px;
+  font-size: 11.5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* Collapsible New Session Drawer */
+.new-session-drawer {
+  background: var(--bg-2);
+  border-bottom: 1px solid var(--border);
+  padding: 10px 14px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex-shrink: 0;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.08);
+}
+
+.new-session-drawer.hidden {
+  display: none;
+}
+
+.ns-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ns-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 650;
+  font-size: 12.5px;
+  color: var(--fg-1);
+  flex-wrap: wrap;
+}
+
+.ns-sub {
+  font-weight: 400;
+  font-size: 11px;
+  color: var(--fg-3);
+}
+
+.ns-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
+  gap: 8px;
+}
+
+.ns-grid-compact {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 560px) {
+  .ns-grid,
+  .ns-grid-compact {
+    grid-template-columns: 1fr;
+  }
+}
+
+.ns-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.ns-field label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--fg-2);
+}
+
+.ns-field input,
+.ns-field select,
+.ns-field textarea {
+  width: 100%;
+  background: var(--bg-1);
+  color: var(--fg-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 6px 8px;
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.ns-field input:focus,
+.ns-field select:focus,
+.ns-field textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.ns-field textarea {
+  resize: vertical;
+  min-height: 46px;
+  max-height: 110px;
+}
+
+.ns-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ns-hint {
+  font-size: 11px;
+  color: var(--fg-3);
+}
+
+.ns-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Desktop Writer-Lock & Fork Banner */
+.lock-banner {
+  margin: 8px 14px 0;
+  padding: 8px 11px;
+  border-radius: 8px;
+  background: var(--warn-bg);
+  border: 1px solid rgba(217, 119, 6, 0.36);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.lock-banner.info {
+  background: var(--bg-2);
+  border-color: var(--border);
+}
+
+.lock-banner-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.lock-banner-title {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--warn);
+}
+
+.lock-banner.info .lock-banner-title {
+  color: var(--fg-1);
+}
+
+.lock-banner-desc {
+  font-size: 11px;
+  color: var(--fg-2);
+  line-height: 1.4;
+}
+
+.lock-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 .btn-ghost {
   background: transparent;
   border-color: var(--border-2);
@@ -1030,6 +1221,7 @@ button:disabled {
 
 .toast.err { color: var(--danger); }
 .toast.ok { color: var(--success); }
+.toast.warn { color: var(--warn); }
 
 .empty-state {
   padding: 28px 16px;

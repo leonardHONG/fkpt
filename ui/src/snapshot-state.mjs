@@ -130,3 +130,38 @@ export function getActionTarget(state) {
     turnId: state.displayedTurnId || null,
   };
 }
+
+/**
+ * Commit an intentional redirect to a newly created or forked thread returned by
+ * `codex_ui_action`, advancing the selection epoch so any in-flight polls for
+ * the previous thread are safely discarded.
+ */
+export function commitThreadRedirect(
+  state,
+  nextThreadId,
+  snapshot,
+  { epoch = undefined } = {},
+) {
+  if (epoch !== undefined && epoch !== state.selectionEpoch) {
+    return { accepted: false, reason: "stale_epoch" };
+  }
+  if (!nextThreadId) {
+    return { accepted: false, reason: "missing_thread_id" };
+  }
+  state.selectionEpoch += 1;
+  state.selectedThreadId = nextThreadId;
+  state.switching = false;
+  state.lastPendingKey = "";
+
+  if (!snapshot) {
+    state.displayedThreadId = null;
+    state.displayedTurnId = null;
+    state.switching = true;
+    return { accepted: true, threadId: nextThreadId, turnId: null };
+  }
+
+  return acceptSnapshot(state, snapshot, {
+    epoch: state.selectionEpoch,
+    requestedThreadId: nextThreadId,
+  });
+}

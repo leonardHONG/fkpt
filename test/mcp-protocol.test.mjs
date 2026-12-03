@@ -120,6 +120,10 @@ describe("MCP stdio server protocol", () => {
         toolsByName.get("codex_ui_action")._meta?.ui?.visibility,
         ["app"],
       );
+      const uiActions =
+        toolsByName.get("codex_ui_action").inputSchema?.properties?.action?.enum || [];
+      assert.ok(uiActions.includes("create_session"), "Expected create_session UI action");
+      assert.ok(uiActions.includes("fork"), "Expected fork UI action");
 
       // Verify MCP App UI resource list & read
       const resList = await mcp.rpc("resources/list");

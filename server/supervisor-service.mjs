@@ -96,6 +96,11 @@ function defaultApprovalPolicyForMode(mode) {
   return "untrusted";
 }
 
+export function isWriterLockError(err) {
+  const msg = String(err?.message || err || "");
+  return /already has an active writer/i.test(msg);
+}
+
 export class SupervisorService {
   constructor(options = {}) {
     this.defaultMode =
@@ -124,6 +129,7 @@ export class SupervisorService {
       });
 
     this.monitors = new Map(); // threadId -> ThreadMonitor
+    this.writerLockedThreads = new Set(); // threadIds known to be locked by another writer (e.g. Codex Desktop)
     this.requestCounter = 1;
     this.requestIndex = new Map(); // requestId -> threadId
 
@@ -280,7 +286,15 @@ export class SupervisorService {
         approvalPolicy,
         developerInstructions,
       };
-      threadResp = await this.client.request("thread/resume", resumeParams);
+      try {
+        threadResp = await this.client.request("thread/resume", resumeParams);
+        this.writerLockedThreads.delete(args.threadId);
+      } catch (err) {
+        if (isWriterLockError(err)) {
+          this.writerLockedThreads.add(args.threadId);
+        }
+        throw err;
+      }
     } else {
       const startParams = {
         cwd,
@@ -338,7 +352,10 @@ export class SupervisorService {
         this._fireAutoInterrupt(tid, activeTid);
       },
     });
+    monitor.originator = thread.originator || (attached ? null : "codex-supervisor");
+    monitor.forkedFromId = thread.forkedFromId || null;
     this.monitors.set(threadId, monitor);
+    this.writerLockedThreads.delete(threadId);
 
     // When attaching to an existing daemon thread, hydrate any currently running turn
     // so turnStatus, activeTurnId, and active commandExecution are known immediately.
@@ -1107,6 +1124,190 @@ export class SupervisorService {
   }
 
   /**
+   * Fork any existing daemon thread (including one writer-locked by Codex Desktop)
+   * onto the shared daemon as a fresh supervised thread preserving full conversation context.
+   */
+  async forkSession(args = {}) {
+    const sourceThreadId = args.threadId;
+    if (!sourceThreadId) throw new Error("threadId is required to fork");
+    await this.client.ensureConnected();
+
+    const existingMonitor = this.monitors.get(sourceThreadId) || null;
+    let sourceThread = {};
+    if (!existingMonitor) {
+      const readRes = await this.client
+        .request("thread/read", { threadId: sourceThreadId, includeTurns: false })
+        .catch(() => null);
+      sourceThread = readRes?.thread || {};
+    }
+
+    const mode = args.mode || existingMonitor?.mode || this.defaultMode || "balanced";
+    const heartbeatSec =
+      Number(args.heartbeatSec) ||
+      existingMonitor?.heartbeatSec ||
+      this.defaultHeartbeatSec ||
+      180;
+    const stallSec =
+      args.stallSec !== undefined
+        ? Number(args.stallSec)
+        : existingMonitor?.stallSec !== undefined
+          ? existingMonitor.stallSec
+          : this.defaultStallSec;
+    const sandbox = args.sandbox || existingMonitor?.sandbox || "workspace-write";
+    const approvalPolicy = args.approvalPolicy || defaultApprovalPolicyForMode(mode);
+    const allowedPaths = Array.isArray(args.allowedPaths)
+      ? args.allowedPaths.filter(Boolean)
+      : existingMonitor
+        ? [...existingMonitor.allowedPaths]
+        : [];
+    const enableAskSupervisor = args.enableAskSupervisor ?? true;
+    const useHarness = args.useHarness ?? true;
+    const rawCwd = args.cwd || existingMonitor?.cwd || sourceThread.cwd || process.cwd();
+    const cwd = path.resolve(rawCwd);
+    const model = args.model || existingMonitor?.model || sourceThread.model || null;
+
+    const compiledHarness = useHarness
+      ? this.harness.compileForSession(cwd, {
+          maxRules: args.harnessMaxRules ?? 15,
+          maxChars: args.harnessMaxChars ?? 2400,
+        })
+      : {
+          selectedLessons: [],
+          promptBlock: "",
+          runtimeGuards: { commandGuards: [], forbidPathGuards: [] },
+          paths: { globalHarnessPath: this.harness.globalPath, projectHarnessPath: null },
+        };
+
+    const developerInstructions = buildSupervisorDeveloperInstructions({
+      mode,
+      allowedPaths,
+      enableAskSupervisor,
+      harnessPromptBlock: compiledHarness.promptBlock,
+      extraInstructions: args.extraInstructions || "",
+    });
+
+    const forkResp = await this.client.request("thread/fork", {
+      threadId: sourceThreadId,
+      cwd,
+      model,
+      sandbox,
+      approvalPolicy,
+      developerInstructions,
+      ephemeral: args.ephemeral ?? false,
+      excludeTurns: true,
+      threadSource: args.threadSource ?? "user",
+    });
+
+    const forkedThread = forkResp?.thread || {};
+    const forkedId = forkedThread.id;
+    if (!forkedId) {
+      throw new Error("codex app-server did not return a forked thread.id");
+    }
+
+    const sourceName =
+      args.name ||
+      existingMonitor?.name ||
+      sourceThread.name ||
+      forkedThread.name ||
+      null;
+    const resolvedName = args.name
+      ? String(args.name)
+      : sourceName
+        ? sourceName.endsWith(" (fork)")
+          ? sourceName
+          : `${sourceName} (fork)`
+        : null;
+
+    if (resolvedName) {
+      try {
+        await this.client.request("thread/name/set", {
+          threadId: forkedId,
+          name: resolvedName,
+        });
+      } catch {
+        // Non-fatal if thread naming fails
+      }
+    }
+
+    const resolvedCwd = forkResp?.cwd || forkedThread.cwd || cwd;
+    const resolvedModel = forkResp?.model || model || null;
+
+    const monitor = new ThreadMonitor({
+      threadId: forkedId,
+      name: resolvedName || forkedThread.name || null,
+      cwd: resolvedCwd,
+      model: resolvedModel,
+      sandbox,
+      mode,
+      heartbeatSec,
+      stallSec,
+      allowedPaths,
+      maxDiffLines: args.maxDiffLines ?? existingMonitor?.maxDiffLines,
+      maxConsecutiveCmdFailures:
+        args.maxConsecutiveCmdFailures ?? existingMonitor?.maxConsecutiveCmdFailures,
+      harnessGuards: compiledHarness.runtimeGuards,
+      injectedLessonIds: compiledHarness.selectedLessons.map((l) => l.id),
+      autoInterruptOn:
+        args.autoInterruptOn ??
+        (existingMonitor ? [...existingMonitor.autoInterruptOn] : undefined),
+      onAutoInterrupt: ({ threadId: tid, turnId: activeTid }) => {
+        this._fireAutoInterrupt(tid, activeTid);
+      },
+    });
+    monitor.originator = forkedThread.originator || "codex-supervisor";
+    monitor.forkedFromId = forkedThread.forkedFromId || sourceThreadId;
+    this.monitors.set(forkedId, monitor);
+    this.writerLockedThreads.delete(forkedId);
+
+    // Hydrate the most recent persisted turn so prior reply/commands remain visible in UI
+    try {
+      const turnsRes = await this.client.request("thread/turns/list", {
+        threadId: forkedId,
+        limit: 1,
+        itemsView: "full",
+        sortDirection: "desc",
+      });
+      const latestTurn = Array.isArray(turnsRes?.data) ? turnsRes.data[0] : null;
+      if (latestTurn) {
+        monitor.hydrateTurn(latestTurn);
+      }
+    } catch {
+      // Non-fatal if daemon doesn't support turns list
+    }
+
+    monitor.recordEvent("thread_forked", {
+      originalThreadId: sourceThreadId,
+      forkedThreadId: forkedId,
+    });
+
+    const initialPrompt = String(args.prompt ?? args.message ?? "").trim();
+    let dispatched = null;
+    if (initialPrompt) {
+      dispatched = await this.dispatch({
+        threadId: forkedId,
+        prompt: initialPrompt,
+        cwd: resolvedCwd,
+        model: resolvedModel || undefined,
+      });
+    }
+
+    return {
+      originalThreadId: sourceThreadId,
+      forkedThreadId: forkedId,
+      threadId: forkedId,
+      name: monitor.name,
+      cwd: resolvedCwd,
+      model: resolvedModel,
+      sandbox,
+      mode,
+      dispatched,
+      note: initialPrompt
+        ? "Forked thread onto shared daemon and dispatched your message."
+        : "Forked thread onto shared daemon and attached supervision.",
+    };
+  }
+
+  /**
    * Build a rich, bounded snapshot for the embedded Antigravity "Codex Live" MCP App.
    * Combines in-memory supervised monitors with live shared-daemon thread discovery
    * so users can monitor BOTH supervised threads AND any active CLI/daemon thread.
@@ -1148,16 +1349,24 @@ export class SupervisorService {
       const statusType =
         typeof raw.status === "object" ? raw.status?.type : raw.status;
       const isLoaded = loadedIds.has(raw.id);
+      if (isLoaded) {
+        this.writerLockedThreads.delete(raw.id);
+      }
+      const originator = raw.originator || null;
       threadMap.set(raw.id, {
         id: raw.id,
         name: raw.name || null,
         preview: raw.preview ? String(raw.preview).slice(0, 140) : null,
         cwd: raw.cwd || null,
         model: raw.model || null,
+        originator,
+        forkedFromId: raw.forkedFromId || null,
         status: isLoaded && statusType === "active" ? "inProgress" : statusType || "idle",
         updatedAt: raw.updatedAt || raw.createdAt || 0,
         supervised: false,
         loadedOnDaemon: isLoaded,
+        desktopOwned: originator === "Codex Desktop" && !isLoaded,
+        writerLocked: this.writerLockedThreads.has(raw.id),
         pendingCount: 0,
         diffStats: null,
         mode: null,
@@ -1166,6 +1375,7 @@ export class SupervisorService {
 
     // Ensure any loaded thread not in top `limit` also appears
     for (const lid of loadedIds) {
+      this.writerLockedThreads.delete(lid);
       if (!threadMap.has(lid)) {
         threadMap.set(lid, {
           id: lid,
@@ -1173,10 +1383,14 @@ export class SupervisorService {
           preview: null,
           cwd: null,
           model: null,
+          originator: null,
+          forkedFromId: null,
           status: "inProgress",
           updatedAt: Math.floor(Date.now() / 1000),
           supervised: false,
           loadedOnDaemon: true,
+          desktopOwned: false,
+          writerLocked: false,
           pendingCount: 0,
           diffStats: null,
           mode: null,
@@ -1187,6 +1401,7 @@ export class SupervisorService {
     // Overlay live in-memory supervised monitors
     for (const m of this.monitors.values()) {
       const existing = threadMap.get(m.threadId) || {};
+      this.writerLockedThreads.delete(m.threadId);
       threadMap.set(m.threadId, {
         ...existing,
         id: m.threadId,
@@ -1194,6 +1409,8 @@ export class SupervisorService {
         preview: existing.preview || null,
         cwd: m.cwd || existing.cwd || null,
         model: m.model || existing.model || null,
+        originator: m.originator || existing.originator || "codex-supervisor",
+        forkedFromId: m.forkedFromId || existing.forkedFromId || null,
         status: m.turnStatus || existing.status || "idle",
         updatedAt: Math.max(
           existing.updatedAt || 0,
@@ -1201,6 +1418,8 @@ export class SupervisorService {
         ),
         supervised: true,
         loadedOnDaemon: loadedIds.has(m.threadId) || m.turnStatus === "inProgress",
+        desktopOwned: false,
+        writerLocked: false,
         pendingCount: m.pendingRequests.size,
         diffStats: m.diffStats,
         mode: m.mode,
@@ -1248,6 +1467,23 @@ export class SupervisorService {
       .slice(0, 20)
       .map(({ _filePath, ...rest }) => rest);
 
+    // Recent workspace directories to pre-populate the "+ 新建会话" drawer
+    const recentCwds = [];
+    const seenCwds = new Set();
+    const pushCwd = (dir) => {
+      if (!dir || typeof dir !== "string") return;
+      const trimmed = dir.trim();
+      if (!trimmed || seenCwds.has(trimmed)) return;
+      seenCwds.add(trimmed);
+      recentCwds.push(trimmed);
+    };
+    pushCwd(selected?.cwd);
+    for (const t of threads) {
+      pushCwd(t.cwd);
+      if (recentCwds.length >= 10) break;
+    }
+    pushCwd(process.cwd());
+
     return {
       generatedAt: Date.now(),
       daemon: {
@@ -1265,6 +1501,11 @@ export class SupervisorService {
           (t) => t.status === "inProgress" || t.status === "active",
         ).length,
         pendingApprovals: threads.reduce((acc, t) => acc + (t.pendingCount || 0), 0),
+      },
+      workspaceDefaults: {
+        defaultCwd: selected?.cwd || recentCwds[0] || process.cwd(),
+        recentCwds,
+        defaultMode: this.defaultMode,
       },
       threads,
       selectedThreadId: selectedId,
@@ -1294,6 +1535,11 @@ export class SupervisorService {
     return {
       source: "supervised",
       canAttach: false,
+      canFork: true,
+      originator: m.originator || "codex-supervisor",
+      forkedFromId: m.forkedFromId || null,
+      desktopOwned: false,
+      writerLocked: false,
       threadId: m.threadId,
       name: m.name || m.threadId.slice(0, 8),
       cwd: m.cwd,
@@ -1475,9 +1721,19 @@ export class SupervisorService {
       meta?.status ||
       "idle";
 
+    const originator = t.originator || meta?.originator || null;
+    const isLoaded = Boolean(meta?.loadedOnDaemon);
+    const writerLocked = this.writerLockedThreads.has(threadId);
+    const desktopOwned = originator === "Codex Desktop" && !isLoaded;
+
     return {
       source: "daemon_passive",
       canAttach: true,
+      canFork: true,
+      originator,
+      forkedFromId: t.forkedFromId || meta?.forkedFromId || null,
+      desktopOwned,
+      writerLocked,
       threadId,
       name: t.name || meta?.name || threadId.slice(0, 8),
       cwd: t.cwd || meta?.cwd || null,
@@ -1522,18 +1778,87 @@ export class SupervisorService {
     };
   }
 
+  _buildWriterLockedUiResult(action, threadId, pendingMessage = null) {
+    this.writerLockedThreads.add(threadId);
+    return {
+      ok: false,
+      code: "WRITER_LOCKED",
+      writerLocked: true,
+      canFork: true,
+      action,
+      threadId,
+      pendingMessage: pendingMessage || null,
+      error:
+        "该会话正被 Codex Desktop 占用写锁，无法直接写入。点击「Fork 并发送」或「Fork 接管」即可基于完整上下文在共享守护进程中继续。",
+    };
+  }
+
   async executeUiAction(args = {}) {
     const { action, threadId } = args;
     if (!action) throw new Error("action is required");
 
     switch (action) {
+      case "create_session": {
+        const session = await this.startSession({
+          cwd: args.cwd || undefined,
+          name: args.name ? String(args.name).trim() : undefined,
+          model: args.model ? String(args.model).trim() : undefined,
+          sandbox: args.sandbox || "workspace-write",
+          mode: args.mode || this.defaultMode,
+          allowedPaths: Array.isArray(args.allowedPaths)
+            ? args.allowedPaths
+            : undefined,
+        });
+        const initialPrompt = String(args.prompt ?? args.message ?? "").trim();
+        let dispatched = null;
+        if (initialPrompt) {
+          dispatched = await this.dispatch({
+            threadId: session.threadId,
+            prompt: initialPrompt,
+          });
+        }
+        return {
+          ok: true,
+          action,
+          threadId: session.threadId,
+          result: { session, dispatched },
+        };
+      }
+
+      case "fork": {
+        if (!threadId) throw new Error("threadId is required");
+        const forked = await this.forkSession({
+          threadId,
+          name: args.name ? String(args.name).trim() : undefined,
+          cwd: args.cwd || undefined,
+          model: args.model ? String(args.model).trim() : undefined,
+          sandbox: args.sandbox || undefined,
+          mode: args.mode || this.defaultMode,
+          prompt: args.prompt,
+          message: args.message,
+        });
+        return {
+          ok: true,
+          action,
+          threadId: forked.forkedThreadId,
+          result: forked,
+        };
+      }
+
       case "attach": {
         if (!threadId) throw new Error("threadId is required");
-        const attached = await this.startSession({
-          threadId,
-          mode: args.mode || this.defaultMode,
-        });
-        return { ok: true, action, result: attached };
+        try {
+          const attached = await this.startSession({
+            threadId,
+            mode: args.mode || this.defaultMode,
+          });
+          return { ok: true, action, threadId, result: attached };
+        } catch (err) {
+          if (isWriterLockError(err)) {
+            return this._buildWriterLockedUiResult(action, threadId, null);
+          }
+          throw err;
+        }
       }
 
       case "detach": {
@@ -1543,7 +1868,7 @@ export class SupervisorService {
           interruptIfRunning: false,
           archive: false,
         });
-        return { ok: true, action, result: closed };
+        return { ok: true, action, threadId, result: closed };
       }
 
       case "interrupt": {
@@ -1554,7 +1879,7 @@ export class SupervisorService {
             turnId: args.turnId || undefined,
             followUpPrompt: args.followUpPrompt,
           });
-          return { ok: true, action, result: res };
+          return { ok: true, action, threadId, result: res };
         }
         // Passive daemon thread: prefer explicit turnId from UI, else look up active turn
         await this.client.ensureConnected();
@@ -1571,13 +1896,21 @@ export class SupervisorService {
         if (!targetTurnId) {
           throw new Error(`No active turn found on thread ${threadId}`);
         }
-        await this.client.request("turn/interrupt", {
-          threadId,
-          turnId: targetTurnId,
-        });
+        try {
+          await this.client.request("turn/interrupt", {
+            threadId,
+            turnId: targetTurnId,
+          });
+        } catch (err) {
+          if (isWriterLockError(err)) {
+            return this._buildWriterLockedUiResult(action, threadId, null);
+          }
+          throw err;
+        }
         return {
           ok: true,
           action,
+          threadId,
           result: { threadId, interruptedTurnId: targetTurnId },
         };
       }
@@ -1588,15 +1921,37 @@ export class SupervisorService {
           throw new Error("message is required");
         }
         if (!this.monitors.has(threadId)) {
-          await this.startSession({ threadId, mode: this.defaultMode });
+          try {
+            await this.startSession({ threadId, mode: this.defaultMode });
+          } catch (err) {
+            if (isWriterLockError(err)) {
+              return this._buildWriterLockedUiResult(
+                action,
+                threadId,
+                String(args.message).trim(),
+              );
+            }
+            throw err;
+          }
         }
-        const res = await this.steer({
-          threadId,
-          turnId: args.turnId || undefined,
-          message: args.message,
-          strategy: args.strategy || "interrupt",
-        });
-        return { ok: true, action, result: res };
+        try {
+          const res = await this.steer({
+            threadId,
+            turnId: args.turnId || undefined,
+            message: args.message,
+            strategy: args.strategy || "interrupt",
+          });
+          return { ok: true, action, threadId, result: res };
+        } catch (err) {
+          if (isWriterLockError(err)) {
+            return this._buildWriterLockedUiResult(
+              action,
+              threadId,
+              String(args.message).trim(),
+            );
+          }
+          throw err;
+        }
       }
 
       case "respond": {
