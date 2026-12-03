@@ -52,7 +52,7 @@ function setToast(text, kind = "") {
   state.toast = { text, kind };
   const el = document.getElementById("toast-bar");
   if (!el) return;
-  el.className = `toast ${kind}`;
+  el.className = `toast-float ${kind}`;
   el.textContent = text;
   if (toastClearTimer) clearTimeout(toastClearTimer);
   if (text && kind !== "err") {
@@ -62,6 +62,66 @@ function setToast(text, kind = "") {
       }
     }, 4000);
   }
+}
+
+const EFFORT_LABELS = {
+  minimal: "极简",
+  low: "低",
+  medium: "中",
+  high: "高",
+  xhigh: "极高",
+  max: "最强",
+  ultra: "超算",
+  persistent: "深度",
+};
+
+function formatEffortLabel(effort) {
+  const key = String(effort || "").trim();
+  if (!key) return "思考 默认";
+  const cn = EFFORT_LABELS[key];
+  return cn ? `思考 ${cn}` : `思考 ${key}`;
+}
+
+function getEffectiveModelAndEffort(snap) {
+  const catalog = snap?.modelCatalog || { defaultModel: null, defaultEffort: null, models: [] };
+  const sel = snap?.selected;
+  const models = Array.isArray(catalog.models) ? catalog.models : [];
+
+  const chosenModel =
+    state.draftModel ||
+    sel?.model ||
+    catalog.defaultModel ||
+    models[0]?.id ||
+    "";
+
+  const modelEntry = models.find((m) => m.id === chosenModel) || models[0] || null;
+  const supportedEfforts =
+    modelEntry?.supportedEfforts?.length > 0
+      ? modelEntry.supportedEfforts
+      : ["low", "medium", "high", "xhigh", "max"];
+
+  let chosenEffort =
+    state.draftEffort ||
+    sel?.effort ||
+    catalog.defaultEffort ||
+    modelEntry?.defaultEffort ||
+    supportedEfforts[0] ||
+    "";
+
+  if (chosenEffort && !supportedEfforts.includes(chosenEffort)) {
+    chosenEffort =
+      modelEntry?.defaultEffort && supportedEfforts.includes(modelEntry.defaultEffort)
+        ? modelEntry.defaultEffort
+        : supportedEfforts[supportedEfforts.length - 1] || "";
+  }
+
+  return {
+    models,
+    modelEntry,
+    model: chosenModel,
+    effort: chosenEffort,
+    supportedEfforts,
+  };
 }
 
 function closeMoreMenu(shouldRender = false) {
@@ -172,6 +232,7 @@ function buildStaticShell() {
         <nav class="topbar-nav" id="tabs-bar" aria-label="主视图切换">
           <button type="button" class="nav-seg-btn active" data-tab="live">对话</button>
           <button type="button" class="nav-seg-btn" data-tab="workbench">变更</button>
+          <button type="button" class="nav-seg-btn" data-tab="harness">错题本</button>
         </nav>
 
         <div class="topbar-right">
@@ -190,6 +251,16 @@ function buildStaticShell() {
           <label for="ns-cwd">工作目录</label>
           <input id="ns-cwd" type="text" list="ns-cwd-list" placeholder="/path/to/repo" autocomplete="off" />
           <datalist id="ns-cwd-list"></datalist>
+        </div>
+        <div class="ns-grid-2">
+          <div class="ns-field">
+            <label for="ns-model">模型</label>
+            <select id="ns-model"></select>
+          </div>
+          <div class="ns-field">
+            <label for="ns-effort">思考能力</label>
+            <select id="ns-effort"></select>
+          </div>
         </div>
         <div class="ns-field">
           <label for="ns-prompt">首条任务指令（可选，⌘↵ 创建）</label>
@@ -261,6 +332,7 @@ function buildStaticShell() {
           </div>
 
           <footer class="composer-wrap">
+            <div id="toast-bar" class="toast-float"></div>
             <div class="composer-island">
               <div id="attach-bar" class="attach-bar hidden">
                 <input id="attach-mentions" class="attach-input" type="text" placeholder="@文件引用（逗号分隔，如 src/auth.ts）" autocomplete="off" />
@@ -270,7 +342,14 @@ function buildStaticShell() {
               <div class="composer-foot">
                 <div class="composer-foot-left">
                   <button id="btn-toggle-attach" type="button" class="btn-icon" title="附带 @文件引用 或 本地截图">${icon("paperclip", 13)}</button>
-                  <div id="toast-bar" class="toast"></div>
+                  <div class="pill-select-wrap" title="切换 Codex 模型（下一轮立即生效）">
+                    <select id="composer-model-select" class="pill-select" aria-label="选择模型"></select>
+                    <span class="pill-select-chev">${icon("chevron", 10)}</span>
+                  </div>
+                  <div class="pill-select-wrap" title="切换思考能力强度（Reasoning Effort）">
+                    <select id="composer-effort-select" class="pill-select effort-select" aria-label="选择思考能力"></select>
+                    <span class="pill-select-chev">${icon("chevron", 10)}</span>
+                  </div>
                 </div>
                 <div class="composer-foot-right">
                   <button id="btn-steer-queue" type="button" class="btn-ghost btn-xs hidden" title="等当前命令跑完后再读取">排队</button>
@@ -286,6 +365,8 @@ function buildStaticShell() {
 
   const drawerEl = document.getElementById("new-session-drawer");
   const nsCwdEl = document.getElementById("ns-cwd");
+  const nsModelEl = document.getElementById("ns-model");
+  const nsEffortEl = document.getElementById("ns-effort");
   const nsNameEl = document.getElementById("ns-name");
   const nsModeEl = document.getElementById("ns-mode");
   const nsSandboxEl = document.getElementById("ns-sandbox");
@@ -305,6 +386,8 @@ function buildStaticShell() {
   const tabBodyEl = document.getElementById("tab-body");
   const scrollBottomBtn = document.getElementById("btn-scroll-bottom");
   const input = document.getElementById("steer-input");
+  const composerModelEl = document.getElementById("composer-model-select");
+  const composerEffortEl = document.getElementById("composer-effort-select");
 
   const isNarrowViewport = () => window.innerWidth < 840;
 
@@ -419,6 +502,56 @@ function buildStaticShell() {
   document.getElementById("ns-close").addEventListener("click", () => closeNewSessionDrawer(false));
   document.getElementById("ns-cancel").addEventListener("click", () => closeNewSessionDrawer(false));
 
+  const applyModelEffortChange = async (nextModel, nextEffort) => {
+    state.draftModel = nextModel || null;
+    state.draftEffort = nextEffort || null;
+    const eff = getEffectiveModelAndEffort(state.snapshot);
+    state.draftModel = eff.model || null;
+    state.draftEffort = eff.effort || null;
+    renderModelAndEffortControls(state.snapshot);
+
+    const target = getActionTarget(state);
+    if (target.ready && target.threadId) {
+      await runUiAction(
+        {
+          action: "set_model_config",
+          threadId: target.threadId,
+          model: eff.model || undefined,
+          effort: eff.effort || undefined,
+        },
+        () => {
+          const mName = eff.modelEntry?.displayName || eff.model || "默认模型";
+          const eLabel = EFFORT_LABELS[eff.effort] || eff.effort || "默认";
+          setToast(`已切换 ${mName} · 思考 ${eLabel}`, "ok");
+        },
+      );
+    } else {
+      const mName = eff.modelEntry?.displayName || eff.model || "默认模型";
+      const eLabel = EFFORT_LABELS[eff.effort] || eff.effort || "默认";
+      setToast(`已预设 ${mName} · 思考 ${eLabel}`, "ok");
+    }
+  };
+
+  composerModelEl.addEventListener("change", () => {
+    applyModelEffortChange(composerModelEl.value, state.draftEffort || composerEffortEl.value);
+  });
+  composerEffortEl.addEventListener("change", () => {
+    applyModelEffortChange(state.draftModel || composerModelEl.value, composerEffortEl.value);
+  });
+
+  nsModelEl.addEventListener("change", () => {
+    const models = state.snapshot?.modelCatalog?.models || [];
+    const entry = models.find((m) => m.id === nsModelEl.value);
+    const efforts = entry?.supportedEfforts?.length
+      ? entry.supportedEfforts
+      : ["low", "medium", "high", "xhigh", "max"];
+    const prev = nsEffortEl.value;
+    nsEffortEl.innerHTML = efforts
+      .map((e) => `<option value="${esc(e)}">${esc(EFFORT_LABELS[e] ? `${EFFORT_LABELS[e]} (${e})` : e)}</option>`)
+      .join("");
+    nsEffortEl.value = efforts.includes(prev) ? prev : entry?.defaultEffort || efforts[0] || "";
+  });
+
   const submitNewSession = async () => {
     const cwd =
       nsCwdEl.value.trim() ||
@@ -428,11 +561,15 @@ function buildStaticShell() {
       "";
     const prompt = nsPromptEl.value.trim();
     const worktree = Boolean(nsWorktreeEl.checked);
+    const chosenModel = nsModelEl.value || state.draftModel || undefined;
+    const chosenEffort = nsEffortEl.value || state.draftEffort || undefined;
     await runUiAction(
       {
         action: "create_session",
         cwd: cwd || undefined,
         name: nsNameEl.value.trim() || undefined,
+        model: chosenModel,
+        effort: chosenEffort,
         mode: nsModeEl.value || "balanced",
         sandbox: nsSandboxEl.value || "workspace-write",
         worktree,
@@ -445,6 +582,8 @@ function buildStaticShell() {
         images: parseCsvList(attachImagesEl.value).length ? parseCsvList(attachImagesEl.value) : undefined,
       },
       () => {
+        state.draftModel = chosenModel || null;
+        state.draftEffort = chosenEffort || null;
         closeNewSessionDrawer(true);
         state.activeTab = "live";
         state.lastTabRenderKey = "";
@@ -466,6 +605,8 @@ function buildStaticShell() {
     closeMoreMenu(false);
     closeHistoryDrawer();
     if (!beginThreadSwitch(state, nextId)) return;
+    state.draftModel = null;
+    state.draftEffort = null;
     state.lastTabRenderKey = "";
     setToast("切换中…", "");
     renderAll();
@@ -494,8 +635,15 @@ function buildStaticShell() {
   };
 
   const forkThread = async (threadId, message = "") => {
+    const eff = getEffectiveModelAndEffort(state.snapshot);
     await runUiAction(
-      { action: "fork", threadId, message: message || undefined },
+      {
+        action: "fork",
+        threadId,
+        model: eff.model || undefined,
+        effort: eff.effort || undefined,
+        message: message || undefined,
+      },
       () => {
         if (message) {
           input.value = "";
@@ -526,12 +674,15 @@ function buildStaticShell() {
     }
     const mentions = parseCsvList(attachMentionsEl.value);
     const images = parseCsvList(attachImagesEl.value);
+    const eff = getEffectiveModelAndEffort(state.snapshot);
     await runUiAction(
       {
         action: "steer",
         threadId: target.threadId,
         turnId: target.turnId || undefined,
         message,
+        model: eff.model || undefined,
+        effort: eff.effort || undefined,
         mentions: mentions.length ? mentions : undefined,
         images: images.length ? images : undefined,
         strategy,
@@ -969,8 +1120,64 @@ function renderAll() {
   if (alertPip) alertPip.classList.toggle("hidden", !(snap.counts?.pendingApprovals > 0));
 
   renderRecentCwdOptions(snap);
+  renderModelAndEffortControls(snap);
   renderThreadLists(snap);
   renderSelectedThread(snap);
+}
+
+let lastModelSelectKey = "";
+let lastEffortSelectKey = "";
+function renderModelAndEffortControls(snap) {
+  const cModel = document.getElementById("composer-model-select");
+  const cEffort = document.getElementById("composer-effort-select");
+  const nsModel = document.getElementById("ns-model");
+  const nsEffort = document.getElementById("ns-effort");
+  if (!cModel || !cEffort) return;
+
+  const eff = getEffectiveModelAndEffort(snap);
+  const modelList = [...eff.models];
+  if (eff.model && !modelList.some((m) => m.id === eff.model)) {
+    modelList.unshift({
+      id: eff.model,
+      displayName: eff.model,
+      supportedEfforts: eff.supportedEfforts,
+    });
+  }
+
+  const mKey = `${modelList.map((m) => `${m.id}:${m.displayName}`).join("|")}::${eff.model}`;
+  if (mKey !== lastModelSelectKey && document.activeElement !== cModel) {
+    lastModelSelectKey = mKey;
+    const optsHtml =
+      modelList.length > 0
+        ? modelList
+            .map((m) => `<option value="${esc(m.id)}">${esc(m.displayName)}</option>`)
+            .join("")
+        : `<option value="">默认模型</option>`;
+    cModel.innerHTML = optsHtml;
+    if (eff.model) cModel.value = eff.model;
+    if (nsModel && document.activeElement !== nsModel) {
+      nsModel.innerHTML = optsHtml;
+      if (eff.model) nsModel.value = eff.model;
+    }
+  }
+
+  const eKey = `${eff.supportedEfforts.join("|")}::${eff.effort}`;
+  if (eKey !== lastEffortSelectKey && document.activeElement !== cEffort) {
+    lastEffortSelectKey = eKey;
+    cEffort.innerHTML = eff.supportedEfforts
+      .map((e) => `<option value="${esc(e)}">${esc(formatEffortLabel(e))}</option>`)
+      .join("");
+    if (eff.effort) cEffort.value = eff.effort;
+    if (nsEffort && document.activeElement !== nsEffort) {
+      nsEffort.innerHTML = eff.supportedEfforts
+        .map(
+          (e) =>
+            `<option value="${esc(e)}">${esc(EFFORT_LABELS[e] ? `${EFFORT_LABELS[e]} (${e})` : e)}</option>`,
+        )
+        .join("");
+      if (eff.effort) nsEffort.value = eff.effort;
+    }
+  }
 }
 
 let lastCwdDatalistKey = "";
@@ -1146,12 +1353,15 @@ function renderSelectedThread(snap) {
 
   const fCount = sel?.diffStats?.files?.length || 0;
   const cCount = sel?.commands?.length || 0;
+  const lCount = snap.harness?.lessons?.length || 0;
   const wbTotal = fCount + cCount;
 
   for (const btn of document.querySelectorAll("#tabs-bar .nav-seg-btn")) {
     const k = btn.dataset.tab;
     if (k === "workbench") {
       btn.innerHTML = wbTotal > 0 ? `变更 <span class="tab-count">${wbTotal}</span>` : "变更";
+    } else if (k === "harness") {
+      btn.innerHTML = lCount > 0 ? `错题本 <span class="tab-count">${lCount}</span>` : "错题本";
     }
     btn.classList.toggle("active", k === state.activeTab);
   }
@@ -1250,7 +1460,6 @@ function renderMoreMenuPopover(snap, sel, actionsReady, tuckedMenuItems = []) {
     ? `请审查 Codex 会话 ${sel.threadId}（${sel.name || "unnamed"}，状态 ${sel.turnStatus}，目录 ${sel.cwd || ""}），给出下一步决策或接管处理。`
     : "";
 
-  const lCount = snap?.harness?.lessons?.length || 0;
   const ctxPct = sel?.contextUsage?.fillPercent;
   const diffAdded = sel?.diffStats?.addedLines || 0;
   const diffRemoved = sel?.diffStats?.removedLines || 0;
@@ -1258,6 +1467,7 @@ function renderMoreMenuPopover(snap, sel, actionsReady, tuckedMenuItems = []) {
 
   const metaParts = [];
   if (sel?.model) metaParts.push(esc(sel.model));
+  if (sel?.effort) metaParts.push(esc(sel.effort));
   if (ctxPct != null) metaParts.push(`Ctx ${ctxPct}%`);
   if (diffAdded || diffRemoved) {
     metaParts.push(`<span class="diff-plus">+${diffAdded}</span> <span class="diff-minus">-${diffRemoved}</span>`);
@@ -1302,7 +1512,6 @@ function renderMoreMenuPopover(snap, sel, actionsReady, tuckedMenuItems = []) {
     <div id="more-actions-menu" class="more-menu ${state.moreMenuOpen ? "" : "hidden"}" role="menu">
       ${metaBlock}
       ${tuckedBlock}
-      <button type="button" class="menu-item" data-ui-cmd="open_harness">${icon("shield", 13)}<span>治理（错题本与事件）</span>${lCount > 0 ? `<span class="menu-hint">${lCount}</span>` : ""}</button>
       <button type="button" class="menu-item" data-ui-cmd="refresh">${icon("refresh", 13)}<span>立即刷新</span></button>
       <button type="button" class="menu-item" data-ui-cmd="toggle_live">${state.livePolling ? icon("pause", 13) : icon("play", 13)}<span>${state.livePolling ? "暂停实时同步" : "恢复实时同步"}</span><span class="menu-hint">${state.livePolling ? "开" : "关"}</span></button>
       ${threadItems.length ? `<div class="menu-divider"></div>${threadItems.filter(Boolean).join("")}` : ""}
@@ -1942,8 +2151,8 @@ function renderHarnessTab(sel, harness) {
   const subHead = `
     <div class="subview-head">
       <div class="subview-title">
-        <button type="button" class="btn-ghost btn-xs" data-ui-cmd="back_live">${icon("arrowLeft", 13)}<span>返回</span></button>
-        <span>治理 · 错题本与事件</span>
+        ${icon("shield", 14)}
+        <span>错题本与 Watchdog 事件</span>
       </div>
       ${harness?.cwd ? `<button type="button" class="btn-outline btn-xs" data-harness-action="sync_agents">同步 AGENTS.md</button>` : ""}
     </div>

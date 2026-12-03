@@ -1765,4 +1765,86 @@ describe("P0 & P1 architecture regression suite", () => {
     });
     assert.equal(svc.requestIndex.has(req1101.requestId), false);
   });
+
+  it("modelCatalog & set_model_config propagate model and reasoning effort end-to-end", async () => {
+    const client = new MockCodexClient();
+    client.rpcHandlers.set("model/list", () => ({
+      data: [
+        {
+          id: "gpt-6.2-sol",
+          displayName: "GPT-6.2-Sol",
+          hidden: false,
+          isDefault: true,
+          defaultReasoningEffort: "low",
+          supportedReasoningEfforts: [
+            { reasoningEffort: "low" },
+            { reasoningEffort: "high" },
+            { reasoningEffort: "xhigh" },
+          ],
+        },
+        {
+          id: "gpt-6.2-astra",
+          displayName: "GPT-6.2-Astra",
+          hidden: false,
+          isDefault: false,
+          defaultReasoningEffort: "high",
+          supportedReasoningEfforts: [
+            { reasoningEffort: "medium" },
+            { reasoningEffort: "high" },
+            { reasoningEffort: "xhigh" },
+            { reasoningEffort: "ultra" },
+          ],
+        },
+      ],
+    }));
+    client.rpcHandlers.set("config/read", () => ({
+      config: { model: "gpt-6.2-astra", model_reasoning_effort: "xhigh" },
+    }));
+
+    const svc = new SupervisorService({ client, runtimeStatePath: null });
+    const created = await svc.executeUiAction({
+      action: "create_session",
+      cwd: "/repo",
+      model: "gpt-6.2-sol",
+      effort: "low",
+      prompt: "initial task",
+    });
+    assert.equal(created.ok, true);
+    const firstTurn = client.requests.find((r) => r.method === "turn/start");
+    assert.equal(firstTurn.params.model, "gpt-6.2-sol");
+    assert.equal(firstTurn.params.effort, "low");
+
+    const snap1 = await svc.getMonitorSnapshot({ threadId: created.threadId });
+    assert.equal(snap1.modelCatalog.defaultModel, "gpt-6.2-astra");
+    assert.equal(snap1.modelCatalog.defaultEffort, "xhigh");
+    assert.equal(snap1.modelCatalog.models.length, 2);
+    assert.equal(snap1.selected.model, "gpt-6.2-sol");
+    assert.equal(snap1.selected.effort, "low");
+
+    // Switch model + reasoning effort via UI action -> persisted on monitor & used on next steer/dispatch
+    const updated = await svc.executeUiAction({
+      action: "set_model_config",
+      threadId: created.threadId,
+      model: "gpt-6.2-astra",
+      effort: "ultra",
+    });
+    assert.equal(updated.ok, true);
+    assert.equal(updated.result.model, "gpt-6.2-astra");
+    assert.equal(updated.result.effort, "ultra");
+
+    // Mark first turn complete and send next turn via steer
+    client.emit("notification", {
+      method: "turn/completed",
+      params: { threadId: created.threadId, turn: { id: "turn_1", status: "completed", items: [] } },
+    });
+    await svc.executeUiAction({
+      action: "steer",
+      threadId: created.threadId,
+      message: "deep architecture review",
+    });
+    const turnReqs = client.requests.filter((r) => r.method === "turn/start");
+    const secondTurn = turnReqs[turnReqs.length - 1];
+    assert.equal(secondTurn.params.model, "gpt-6.2-astra");
+    assert.equal(secondTurn.params.effort, "ultra");
+  });
 });

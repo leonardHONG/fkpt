@@ -382,9 +382,14 @@ export class SupervisorService {
 
     this.monitors = new Map(); // threadId -> ThreadMonitor
     this.writerLockedThreads = new Set(); // threadIds known to be locked by another writer (e.g. Codex Desktop)
+    this.threadConfigOverrides = new Map(); // threadId -> { model, effort } chosen via UI before next turn
     this.requestCounter = 1;
     this.requestIndex = new Map(); // requestId -> threadId
     this.connectionEpoch = 1;
+    this._modelCatalogCache = {
+      expiresAt: 0,
+      data: null,
+    };
     this.daemonListCacheTtlMs =
       options.daemonListCacheTtlMs !== undefined
         ? Number(options.daemonListCacheTtlMs)
@@ -811,7 +816,11 @@ export class SupervisorService {
     }
 
     const resolvedCwd = threadResp?.cwd || thread.cwd || cwd;
-    const resolvedModel = threadResp?.model || args.model || null;
+    const prevOverride = this.threadConfigOverrides.get(threadId) || null;
+    const resolvedModel =
+      args.model || prevOverride?.model || threadResp?.model || null;
+    const resolvedEffort =
+      args.effort || prevOverride?.effort || threadResp?.reasoningEffort || null;
 
     // P1-10: Idempotent re-attach — reuse existing monitor in place instead of clobbering snapshots/waiters/pending!
     let monitor = attached ? this.monitors.get(threadId) : null;
@@ -819,6 +828,7 @@ export class SupervisorService {
       monitor.name = finalName || monitor.name;
       monitor.cwd = resolvedCwd || monitor.cwd;
       monitor.model = resolvedModel || monitor.model;
+      monitor.effort = resolvedEffort || monitor.effort;
       monitor.sandbox = sandbox;
       monitor.mode = mode;
       monitor.heartbeatSec = heartbeatSec;
@@ -842,6 +852,7 @@ export class SupervisorService {
         name: finalName,
         cwd: resolvedCwd,
         model: resolvedModel,
+        effort: resolvedEffort,
         sandbox,
         mode,
         heartbeatSec,
@@ -1009,12 +1020,17 @@ export class SupervisorService {
           ? STANDARD_DELIVERY_OUTPUT_SCHEMA
           : null;
 
+    const effectiveModel = args.model || monitor.model || null;
+    const effectiveEffort = args.effort || monitor.effort || null;
+    if (args.model) monitor.model = String(args.model).trim();
+    if (args.effort) monitor.effort = String(args.effort).trim();
+
     const turnParams = {
       threadId,
       input,
       cwd: targetCwd,
-      model: args.model || null,
-      effort: args.effort || null,
+      model: effectiveModel,
+      effort: effectiveEffort,
     };
     if (effectiveOutputSchema) {
       turnParams.outputSchema = effectiveOutputSchema;
@@ -1284,6 +1300,8 @@ export class SupervisorService {
       prompt: String(message),
       images: args.images,
       mentions: args.mentions,
+      model: args.model || undefined,
+      effort: args.effort || undefined,
     });
 
     return {
@@ -2640,7 +2658,14 @@ export class SupervisorService {
     }
 
     const resolvedCwd = forkResp?.cwd || forkedThread.cwd || cwd;
-    const resolvedModel = forkResp?.model || model || null;
+    const prevOverride = this.threadConfigOverrides.get(sourceThreadId) || null;
+    const resolvedModel =
+      args.model || prevOverride?.model || forkResp?.model || model || null;
+    const resolvedEffort =
+      args.effort ||
+      prevOverride?.effort ||
+      existingMonitor?.effort ||
+      null;
 
     // P1-10: Share unified _createThreadMonitor factory with startSession (wiring onCompletionGateReject + onRequestResolved!)
     const monitor = this._createThreadMonitor({
@@ -2648,6 +2673,7 @@ export class SupervisorService {
       name: resolvedName || forkedThread.name || null,
       cwd: resolvedCwd,
       model: resolvedModel,
+      effort: resolvedEffort,
       sandbox,
       mode,
       heartbeatSec,
@@ -2705,6 +2731,7 @@ export class SupervisorService {
         prompt: initialPrompt,
         cwd: resolvedCwd,
         model: resolvedModel || undefined,
+        effort: resolvedEffort || undefined,
       });
     }
 
@@ -2934,6 +2961,14 @@ export class SupervisorService {
     }
     pushCwd(process.cwd());
 
+    const modelCatalog = connection.connected
+      ? await this._getModelCatalog({ force: forceRefresh })
+      : this._modelCatalogCache.data || {
+          defaultModel: null,
+          defaultEffort: null,
+          models: [],
+        };
+
     return {
       generatedAt: Date.now(),
       daemon: {
@@ -2957,6 +2992,7 @@ export class SupervisorService {
         recentCwds,
         defaultMode: this.defaultMode,
       },
+      modelCatalog,
       threads,
       selectedThreadId: selectedId,
       selected,
@@ -2967,6 +3003,73 @@ export class SupervisorService {
         lessons: harnessLessons,
       },
     };
+  }
+
+  async _getModelCatalog({ force = false } = {}) {
+    const now = Date.now();
+    if (!force && this._modelCatalogCache.data && this._modelCatalogCache.expiresAt > now) {
+      return this._modelCatalogCache.data;
+    }
+
+    let defaultModel = null;
+    let defaultEffort = null;
+    const models = [];
+
+    try {
+      const [listRes, cfgRes] = await Promise.all([
+        this.client.request("model/list", {}).catch(() => null),
+        this.client.request("config/read", {}).catch(() => null),
+      ]);
+      const cfg = cfgRes?.config || {};
+      if (cfg.model) defaultModel = String(cfg.model);
+      if (cfg.model_reasoning_effort) {
+        defaultEffort = String(cfg.model_reasoning_effort);
+      }
+
+      const rawList = Array.isArray(listRes?.data) ? listRes.data : [];
+      for (const item of rawList) {
+        const id = String(item?.id || item?.model || "").trim();
+        if (!id || item?.hidden) continue;
+        const supportedEfforts = Array.isArray(item.supportedReasoningEfforts)
+          ? item.supportedReasoningEfforts
+              .map((e) =>
+                typeof e === "string" ? e : String(e?.reasoningEffort || "").trim(),
+              )
+              .filter(Boolean)
+          : ["low", "medium", "high", "xhigh"];
+        models.push({
+          id,
+          displayName: String(item.displayName || id),
+          description: item.description ? String(item.description) : "",
+          isDefault: Boolean(item.isDefault),
+          defaultEffort: item.defaultReasoningEffort
+            ? String(item.defaultReasoningEffort)
+            : supportedEfforts[0] || "medium",
+          supportedEfforts,
+        });
+      }
+      if (!defaultModel) {
+        const defEntry = models.find((m) => m.isDefault) || models[0];
+        if (defEntry) defaultModel = defEntry.id;
+      }
+      if (!defaultEffort) {
+        const matched = models.find((m) => m.id === defaultModel) || models[0];
+        if (matched) defaultEffort = matched.defaultEffort;
+      }
+    } catch {
+      // Non-fatal: degrade gracefully when client/mock does not expose model/list
+    }
+
+    const catalog = {
+      defaultModel,
+      defaultEffort,
+      models,
+    };
+    this._modelCatalogCache = {
+      expiresAt: now + 60_000,
+      data: catalog,
+    };
+    return catalog;
   }
 
   _projectSupervisedMonitor(m, { includeDiff = true, lastDiffHash = null } = {}) {
@@ -2999,6 +3102,7 @@ export class SupervisorService {
       name: m.name || m.threadId.slice(0, 8),
       cwd: m.cwd,
       model: m.model,
+      effort: m.effort || null,
       sandbox: m.sandbox,
       mode: m.mode,
       turnId: m.activeTurnId || m.lastCompletedTurnId,
@@ -3259,7 +3363,12 @@ export class SupervisorService {
       seq: 0,
       name: t.name || meta?.name || threadId.slice(0, 8),
       cwd: t.cwd || meta?.cwd || null,
-      model: t.model || meta?.model || null,
+      model:
+        this.threadConfigOverrides.get(threadId)?.model ||
+        t.model ||
+        meta?.model ||
+        null,
+      effort: this.threadConfigOverrides.get(threadId)?.effort || null,
       sandbox: null,
       mode: null,
       turnId: latestTurn?.id || null,
@@ -3331,10 +3440,13 @@ export class SupervisorService {
 
     switch (action) {
       case "create_session": {
+        const chosenModel = args.model ? String(args.model).trim() : undefined;
+        const chosenEffort = args.effort ? String(args.effort).trim() : undefined;
         const session = await this.startSession({
           cwd: args.cwd || undefined,
           name: args.name ? String(args.name).trim() : undefined,
-          model: args.model ? String(args.model).trim() : undefined,
+          model: chosenModel,
+          effort: chosenEffort,
           sandbox: args.sandbox || "workspace-write",
           mode: args.mode || this.defaultMode,
           allowedPaths: Array.isArray(args.allowedPaths)
@@ -3357,6 +3469,8 @@ export class SupervisorService {
           dispatched = await this.dispatch({
             threadId: session.threadId,
             prompt: initialPrompt,
+            model: chosenModel,
+            effort: chosenEffort,
             verifyCommands: Array.isArray(args.verifyCommands)
               ? args.verifyCommands
               : undefined,
@@ -3397,6 +3511,7 @@ export class SupervisorService {
           name: args.name ? String(args.name).trim() : undefined,
           cwd: args.cwd || undefined,
           model: args.model ? String(args.model).trim() : undefined,
+          effort: args.effort ? String(args.effort).trim() : undefined,
           sandbox: args.sandbox || undefined,
           mode: args.mode || this.defaultMode,
           prompt: args.prompt,
@@ -3554,9 +3669,16 @@ export class SupervisorService {
         if (!args.message || !String(args.message).trim()) {
           throw new Error("message is required");
         }
+        const chosenModel = args.model ? String(args.model).trim() : undefined;
+        const chosenEffort = args.effort ? String(args.effort).trim() : undefined;
         if (!this.monitors.has(threadId)) {
           try {
-            await this.startSession({ threadId, mode: this.defaultMode });
+            await this.startSession({
+              threadId,
+              mode: this.defaultMode,
+              model: chosenModel,
+              effort: chosenEffort,
+            });
           } catch (err) {
             if (isWriterLockError(err)) {
               return this._buildWriterLockedUiResult(
@@ -3575,6 +3697,8 @@ export class SupervisorService {
             message: args.message,
             images: args.images,
             mentions: args.mentions,
+            model: chosenModel,
+            effort: chosenEffort,
             strategy: args.strategy || "interrupt",
           });
           return { ok: true, action, threadId, result: res };
@@ -3588,6 +3712,40 @@ export class SupervisorService {
           }
           throw err;
         }
+      }
+
+      case "set_model_config": {
+        if (!threadId) throw new Error("threadId is required");
+        const nextModel = args.model ? String(args.model).trim() : null;
+        const nextEffort = args.effort ? String(args.effort).trim() : null;
+        const existing = this.threadConfigOverrides.get(threadId) || {};
+        const merged = {
+          model: nextModel || existing.model || null,
+          effort: nextEffort || existing.effort || null,
+        };
+        this.threadConfigOverrides.set(threadId, merged);
+
+        const mon = this.monitors.get(threadId);
+        if (mon) {
+          if (merged.model) mon.model = merged.model;
+          if (merged.effort) mon.effort = merged.effort;
+          mon.recordEvent("model_config_updated", {
+            model: mon.model,
+            effort: mon.effort,
+          });
+          mon._emitStateChange("model_config_updated");
+          this._persistRuntimeState();
+        }
+        return {
+          ok: true,
+          action,
+          threadId,
+          result: {
+            threadId,
+            model: mon ? mon.model : merged.model,
+            effort: mon ? mon.effort : merged.effort,
+          },
+        };
       }
 
       case "respond": {

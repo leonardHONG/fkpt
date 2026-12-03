@@ -1388,6 +1388,23 @@ button:disabled {
   background: linear-gradient(to top, var(--bg-1) 76%, transparent);
 }
 
+.toast-float {
+  max-width: 780px;
+  width: 100%;
+  margin: 0 auto 4px;
+  padding: 0 6px;
+  min-height: 0;
+  font-size: 11px;
+  color: var(--fg-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.toast-float:empty { display: none; }
+.toast-float.ok { color: var(--success); }
+.toast-float.warn { color: var(--warn); }
+.toast-float.err { color: var(--danger); }
+
 .composer-island {
   max-width: 780px;
   width: 100%;
@@ -1448,13 +1465,13 @@ button:disabled {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
 }
 
 .composer-foot-left {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   min-width: 0;
   flex: 1;
 }
@@ -1466,16 +1483,68 @@ button:disabled {
   flex-shrink: 0;
 }
 
-.toast {
-  font-size: 11px;
-  color: var(--fg-3);
+.pill-select-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  border-radius: var(--r-sm);
+  background: transparent;
+  border: 1px solid transparent;
+  transition: background 0.14s ease, border-color 0.14s ease;
+  min-width: 0;
+}
+
+.pill-select-wrap:hover {
+  background: var(--surface-hover);
+  border-color: var(--line-2);
+}
+
+.pill-select-wrap:focus-within {
+  background: var(--surface-hover);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line-1));
+}
+
+.pill-select {
+  appearance: none;
+  -webkit-appearance: none;
+  background: transparent;
+  border: none;
+  color: var(--fg-2);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 4px 20px 4px 7px;
+  border-radius: var(--r-sm);
+  cursor: pointer;
+  outline: none;
+  max-width: 144px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.toast.ok { color: var(--success); }
-.toast.warn { color: var(--warn); }
-.toast.err { color: var(--danger); }
+
+.pill-select:hover,
+.pill-select:focus {
+  color: var(--fg-1);
+}
+
+.pill-select.effort-select {
+  max-width: 102px;
+}
+
+.pill-select option {
+  background: var(--bg-2);
+  color: var(--fg-1);
+}
+
+.pill-select-chev {
+  position: absolute;
+  right: 5px;
+  pointer-events: none;
+  color: var(--fg-3);
+  display: inline-flex;
+  transform: rotate(90deg);
+}
 
 .btn-send-circle {
   width: 28px;

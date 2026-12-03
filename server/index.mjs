@@ -935,6 +935,7 @@ export const TOOL_DEFINITIONS = [
             "worktree_merge",
             "worktree_remove",
             "respond",
+            "set_model_config",
             "harness_toggle",
             "harness_delete",
             "harness_sync_agents",
@@ -972,6 +973,7 @@ export const TOOL_DEFINITIONS = [
           enum: ["read-only", "workspace-write", "danger-full-access"],
         },
         model: { type: "string" },
+        effort: { type: "string" },
         allowedPaths: {
           type: "array",
           items: { type: "string" },

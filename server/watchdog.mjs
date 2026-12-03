@@ -556,6 +556,7 @@ export class ThreadMonitor {
     this.name = config.name || null;
     this.cwd = config.cwd || process.cwd();
     this.model = config.model || null;
+    this.effort = config.effort || null;
     this.sandbox = config.sandbox || "workspace-write";
     this.mode = config.mode || "balanced"; // "balanced" | "strict" | "autonomous"
     this.heartbeatSec = Number(config.heartbeatSec) || 120;
@@ -2594,6 +2595,7 @@ export class ThreadMonitor {
       name: this.name,
       cwd: this.cwd,
       model: this.model,
+      effort: this.effort,
       sandbox: this.sandbox,
       mode: this.mode,
       heartbeatSec: this.heartbeatSec,
