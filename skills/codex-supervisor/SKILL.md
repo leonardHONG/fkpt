@@ -42,14 +42,28 @@ Examples:
 - Clarify ambiguous requirements with the user first.
 - Quickly read key entry points/interfaces so you can give Codex a crisp spec and explicit `allowedPaths`.
 
-### 2. Start Session, Open Live Panel & Dispatch (Non-Blocking)
-1. Call `codex_session_start` (`cwd`, clear `name`, `mode: "balanced"`, `allowedPaths`, `useHarness: true` by default).
+### 2. Reuse or Start Session & Dispatch (Non-Blocking)
+**Thread Reuse Policy (Reuse by Default):**
+- Always check whether a healthy thread for the same repo/task already exists (reuse the `threadId` already active in this conversation, or check `codex_status(includeDaemonThreads: true)`) **before** starting a new conversation.
+- For iterative follow-ups, bug fixes, review rework, or test additions in the same workspace:
+  - Keep the supervised thread alive across related turns — do **not** call `codex_session_close` after every turn if further work on the same task is expected.
+  - Send follow-ups directly via `codex_dispatch(threadId)` (or re-attach idempotently via `codex_session_start(threadId)`, which preserves its existing mode/sandbox/settings).
+  - When context usage approaches `>= 85%` on a healthy trajectory, prefer `codex_compact(threadId)` in place instead of spawning a new thread.
+- **Start a NEW thread only when one of these boundaries applies:**
+  1. **Independent blind review** (`codex_review` — must be an unbiased read-only thread, never the implementing thread).
+  2. **Polluted context / dead end** (`codex_handoff` when repeated corrections fail or `suggestHandoff === true`).
+  3. **Different workspace or unrelated task topic** (avoid cross-task context bleed).
+  4. **Parallel work on the same repo** (`worktree: true` requires an isolated thread per worktree).
+  5. **Protocol or permission mismatch** (e.g., you need `dynamicTools` like `ask_supervisor` or `requirePlanApproval` Phase Gate on an external thread that lacks them — `thread/resume` cannot register new `dynamicTools` — or transitioning read-only ↔ writable / hitting a Codex Desktop `writerLocked` thread where forking is needed).
+
+**Dispatch steps:**
+1. Reuse an existing `threadId`, or start a new one via `codex_session_start` (`cwd`, clear `name`, `mode: "balanced"`, `allowedPaths`, `useHarness: true` by default).
    - Pass `worktree: true` when running parallel workers on the same repo to isolate them in `.codex-supervisor/worktrees/<slug>`.
-   - Pass `requirePlanApproval: true` on large/risky tasks to arm the synchronous **`submit_plan` Phase Gate** (Codex freezes at 0 file edits until you approve its blueprint via `codex_respond`).
+   - Pass `requirePlanApproval: true` on large/risky new tasks to arm the synchronous **`submit_plan` Phase Gate** (Codex freezes at 0 file edits until you approve its blueprint via `codex_respond`).
    - Pass `verifyCommands: ["npm test"]` to arm the zero-token **Completion Gate** (auto-bounces up to 2 times without waking you if Codex forgot to re-run tests after its final edit).
    - Pass `structuredDelivery: true` to enforce the built-in typed JSON delivery contract (`summary`, `changedFiles`, `publicApiChanges`, `verificationCommandsRun`, `risks`) so your context stays clean.
 2. Call `codex_dispatch` with clear goals, constraints, optional `images` / `mentions`, `verifyCommands`, and `structuredDelivery`. Every dispatch silently records a zero-intrusion git tree snapshot for atomic rollback.
-3. Call `codex_open_monitor(threadId)` once after dispatching (or whenever the user asks to watch Codex) so Antigravity opens/focuses the embedded **Codex Live** side pane.
+3. Only call `codex_open_monitor(threadId)` when the user explicitly asks to open or watch the Codex Live panel.
 
 ### 3. Quiet Checkpoint Watch Loop (`codex_watch` — Single or Multiplexed)
 Repeatedly call `codex_watch(threadId)` — OR pass `codex_watch(threadIds: [id1, id2, ...])` to supervise multiple parallel Codex threads concurrently in one event loop without spawning extra watcher subagents — until turns finish:
@@ -89,6 +103,7 @@ Whenever a session had interventions (`learningSummary.suggestRecordLesson === t
 3. Optionally sync high-confidence project rules into `<cwd>/AGENTS.md` via `codex_harness_manage(action: "sync_agents_md")` so CLI users benefit too, and prune stale 0-hit rules periodically.
 
 ## Anti-Patterns to Avoid
+- **Do not spawn disposable threads**: Reuse the existing healthy thread for same-repo follow-ups (and `codex_compact` when full) instead of creating a brand-new conversation every turn.
 - **Do not disturb healthy runs**: Never send cosmetic `codex_steer` messages during a healthy `heartbeat`.
 - **Do not bloat the harness**: Only record crisp, reusable lessons — merge/deduplication handles repeat occurrences automatically.
 - **Do not approve blindly**: Always inspect the full command or file paths on `approval_required`.
