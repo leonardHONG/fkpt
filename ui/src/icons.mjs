@@ -44,6 +44,7 @@ const PATHS = {
   copy: `<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>`,
   arrowDown: `<path d="M12 5v14M6 13l6 6 6-6"/>`,
   arrowUp: `<path d="M12 19V5M6 11l6-6 6 6"/>`,
+  arrowLeft: `<path d="M19 12H5M11 18l-6-6 6-6"/>`,
   sidebar: `<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>`,
   layers: `<polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 12 12 17 22 12"/><polyline points="2 17 12 22 22 17"/>`,
   columns: `<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/>`,

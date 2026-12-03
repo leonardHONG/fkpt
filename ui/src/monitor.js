@@ -60,7 +60,7 @@ function setToast(text, kind = "") {
       if (state.toast?.text === text && el.textContent === text) {
         el.textContent = "";
       }
-    }, 4500);
+    }, 4000);
   }
 }
 
@@ -122,7 +122,7 @@ async function attachContextToHost(label, text) {
   }
   try {
     await host.updateModelContext(text);
-    setToast(`已挂载「${label}」到对话上下文`, "ok");
+    setToast(`已挂载「${label}」`, "ok");
   } catch (err) {
     setToast(`挂载失败: ${err?.message || err}`, "err");
   }
@@ -135,7 +135,7 @@ async function sendToHostConversation(text) {
   }
   try {
     await host.sendMessage(text);
-    setToast("已通知架构师接管审查", "ok");
+    setToast("已通知架构师接管", "ok");
   } catch (err) {
     setToast(`发送失败: ${err?.message || err}`, "err");
   }
@@ -145,13 +145,9 @@ async function openFileInHost(filePath) {
   if (!filePath) return;
   try {
     const res = await host.openFile(filePath);
-    if (res?.ok) {
-      setToast(`已打开 ${shortCwd(filePath)}`, "ok");
-    } else if (res?.unsupported) {
-      setToast("当前视图不支持直接打开文件", "");
-    } else {
-      setToast(`无法打开文件: ${filePath}`, "err");
-    }
+    if (res?.ok) setToast(`已打开 ${shortCwd(filePath)}`, "ok");
+    else if (res?.unsupported) setToast("当前视图不支持直接打开文件", "");
+    else setToast(`无法打开文件: ${filePath}`, "err");
   } catch {
     setToast("当前视图不支持直接打开文件", "");
   }
@@ -163,20 +159,25 @@ function buildStaticShell() {
     <div class="app-shell">
       <header class="topbar">
         <div class="topbar-left">
-          <button id="btn-history-toggle" type="button" class="btn-icon btn-sidebar-toggle" title="历史会话">
+          <button id="btn-history-toggle" type="button" class="btn-icon" title="历史会话">
             ${icon("sidebar", 15)}
-            <span id="sidebar-alert-pip" class="sidebar-alert-pip hidden"></span>
+            <span id="sidebar-alert-pip" class="icon-pip hidden"></span>
           </button>
           <button id="btn-session-title" type="button" class="session-title-btn" title="Codex Live · 点击展开历史会话">
             <span id="daemon-dot" class="dot dot-idle"></span>
             <span id="session-title-text" class="session-title-text">Codex Live</span>
           </button>
         </div>
+
+        <nav class="topbar-nav" id="tabs-bar" aria-label="主视图切换">
+          <button type="button" class="nav-seg-btn active" data-tab="live">对话</button>
+          <button type="button" class="nav-seg-btn" data-tab="workbench">变更</button>
+        </nav>
+
         <div class="topbar-right">
-          <button id="btn-new-session" type="button" class="btn-new-compact" title="新建受监工 Codex 会话">
-            ${icon("plus", 14)}<span>新建</span>
-          </button>
           <div id="topbar-actions-slot" class="topbar-actions-slot"></div>
+          <button id="btn-new-session" type="button" class="btn-icon" title="新建 Codex 会话">${icon("plus", 15)}</button>
+          <div id="more-menu-slot" class="more-menu-wrap"></div>
         </div>
       </header>
 
@@ -195,7 +196,7 @@ function buildStaticShell() {
           <textarea id="ns-prompt" placeholder="描述你想让 Codex 完成的任务，留空则创建待命会话…"></textarea>
         </div>
         <details class="ns-advanced">
-          <summary>${icon("chevron", 11)}<span>高级选项（名称、Worktree、审图闸门、验货门禁）</span></summary>
+          <summary>${icon("chevron", 11)}<span>高级选项</span></summary>
           <div class="ns-adv-body">
             <div class="ns-field">
               <label for="ns-name">会话名称（可选）</label>
@@ -241,40 +242,17 @@ function buildStaticShell() {
         <div id="sidebar-backdrop" class="sidebar-backdrop"></div>
         <aside id="history-sidebar" class="sidebar" aria-label="历史会话">
           <div class="sidebar-top">
-            <div class="sidebar-head-row">
-              <span class="sidebar-heading">${icon("history", 13)}<span>历史会话</span></span>
-              <span id="sidebar-count" class="sidebar-count">0</span>
-            </div>
             <div class="sidebar-search-wrap">
               <span class="sidebar-search-icon">${icon("search", 12)}</span>
-              <input id="sidebar-search" class="sidebar-search" type="search" placeholder="搜索会话或项目…" autocomplete="off" />
+              <input id="sidebar-search" class="sidebar-search" type="search" placeholder="搜索历史会话…" autocomplete="off" />
             </div>
-            <div id="sidebar-filter-seg" class="filter-seg" role="tablist" aria-label="筛选会话">
-              <button type="button" class="filter-seg-btn active" data-filter="all">全部</button>
-              <button type="button" class="filter-seg-btn" data-filter="running">运行</button>
-              <button type="button" class="filter-seg-btn" data-filter="supervised">监工</button>
-              <button type="button" class="filter-seg-btn" data-filter="desktop">Desktop</button>
-            </div>
+            <button id="btn-filter-running" type="button" class="btn-filter-run" title="仅看运行中会话">运行中</button>
           </div>
           <div id="thread-list" class="thread-list"></div>
         </aside>
 
         <main class="detail-pane">
-          <div class="subbar">
-            <nav class="tabs-left" id="tabs-bar">
-              <button type="button" class="tab-btn active" data-tab="live">对话</button>
-              <button type="button" class="tab-btn" data-tab="workbench">Diff &amp; 终端</button>
-              <button type="button" class="tab-btn hidden" data-tab="diff">Diff</button>
-              <button type="button" class="tab-btn hidden" data-tab="commands">终端</button>
-              <button type="button" class="tab-btn" data-tab="harness">治理</button>
-            </nav>
-            <div class="subbar-right">
-              <div id="quiet-meta" class="quiet-meta"></div>
-              <button id="btn-toggle-merge-tabs" type="button" class="btn-merge-icon" title="拆分或合并 Diff 与终端栏">${icon("columns", 13)}</button>
-            </div>
-          </div>
-
-          <div id="notice-stack" class="notice-stack"></div>
+          <div id="notice-slot"></div>
           <div id="pending-slot"></div>
 
           <div class="tab-body-wrap">
@@ -288,7 +266,7 @@ function buildStaticShell() {
                 <input id="attach-mentions" class="attach-input" type="text" placeholder="@文件引用（逗号分隔，如 src/auth.ts）" autocomplete="off" />
                 <input id="attach-images" class="attach-input" type="text" placeholder="本地截图路径（逗号分隔）" autocomplete="off" />
               </div>
-              <textarea id="steer-input" class="composer-input" rows="1" placeholder="给 Codex 发指令或纠偏… ⌘↵ 发送"></textarea>
+              <textarea id="steer-input" class="composer-input" rows="1" placeholder="给 Codex 发指令… ⌘↵ 发送"></textarea>
               <div class="composer-foot">
                 <div class="composer-foot-left">
                   <button id="btn-toggle-attach" type="button" class="btn-icon" title="附带 @文件引用 或 本地截图">${icon("paperclip", 13)}</button>
@@ -296,7 +274,7 @@ function buildStaticShell() {
                 </div>
                 <div class="composer-foot-right">
                   <button id="btn-steer-queue" type="button" class="btn-ghost btn-xs hidden" title="等当前命令跑完后再读取">排队</button>
-                  <button id="btn-steer-interrupt" type="button" class="btn-primary btn-send-pill" title="发送指令">${icon("arrowUp", 13)}<span>发送</span></button>
+                  <button id="btn-steer-interrupt" type="button" class="btn-primary btn-send-circle" title="发送（⌘↵）">${icon("arrowUp", 14)}</button>
                 </div>
               </div>
             </div>
@@ -321,7 +299,7 @@ function buildStaticShell() {
   const attachMentionsEl = document.getElementById("attach-mentions");
   const attachImagesEl = document.getElementById("attach-images");
   const sidebarSearchEl = document.getElementById("sidebar-search");
-  const filterSegEl = document.getElementById("sidebar-filter-seg");
+  const filterRunBtn = document.getElementById("btn-filter-running");
   const sidebarEl = document.getElementById("history-sidebar");
   const backdropEl = document.getElementById("sidebar-backdrop");
   const tabBodyEl = document.getElementById("tab-body");
@@ -364,13 +342,9 @@ function buildStaticShell() {
     if (state.snapshot) renderThreadLists(state.snapshot);
   });
 
-  filterSegEl.addEventListener("click", (ev) => {
-    const btn = ev.target.closest("button[data-filter]");
-    if (!btn) return;
-    state.sidebarFilter = btn.dataset.filter || "all";
-    for (const b of filterSegEl.querySelectorAll(".filter-seg-btn")) {
-      b.classList.toggle("active", b.dataset.filter === state.sidebarFilter);
-    }
+  filterRunBtn.addEventListener("click", () => {
+    state.sidebarFilter = state.sidebarFilter === "running" ? "all" : "running";
+    filterRunBtn.classList.toggle("active", state.sidebarFilter === "running");
     if (state.snapshot) renderThreadLists(state.snapshot);
   });
 
@@ -408,9 +382,7 @@ function buildStaticShell() {
 
   document.getElementById("btn-toggle-attach").addEventListener("click", () => {
     attachBarEl.classList.toggle("hidden");
-    if (!attachBarEl.classList.contains("hidden")) {
-      attachMentionsEl.focus();
-    }
+    if (!attachBarEl.classList.contains("hidden")) attachMentionsEl.focus();
   });
 
   const closeNewSessionDrawer = (clearFields = false) => {
@@ -434,9 +406,7 @@ function buildStaticShell() {
       state.snapshot?.selected?.cwd ||
       state.snapshot?.workspaceDefaults?.defaultCwd ||
       "";
-    if (!nsCwdEl.value.trim() && defaultCwd) {
-      nsCwdEl.value = defaultCwd;
-    }
+    if (!nsCwdEl.value.trim() && defaultCwd) nsCwdEl.value = defaultCwd;
     drawerEl.classList.remove("hidden");
     if (nsCwdEl.value.trim()) nsPromptEl.focus();
     else nsCwdEl.focus();
@@ -478,7 +448,7 @@ function buildStaticShell() {
         closeNewSessionDrawer(true);
         state.activeTab = "live";
         state.lastTabRenderKey = "";
-        setToast(worktree ? "已在独立 Worktree 创建会话" : "已创建会话", "ok");
+        setToast(worktree ? "已在 Worktree 创建会话" : "已创建会话", "ok");
       },
       { redirectToReturnedThread: true },
     );
@@ -497,7 +467,7 @@ function buildStaticShell() {
     closeHistoryDrawer();
     if (!beginThreadSwitch(state, nextId)) return;
     state.lastTabRenderKey = "";
-    setToast("切换会话中…", "");
+    setToast("切换中…", "");
     renderAll();
     pollOnce(true, { force: true });
   };
@@ -509,7 +479,7 @@ function buildStaticShell() {
     state.lastTabRenderKey = "";
     renderAll();
     if (
-      (state.activeTab === "diff" || state.activeTab === "workbench") &&
+      state.activeTab === "workbench" &&
       state.snapshot?.selected &&
       !state.snapshot.selected.diff &&
       state.snapshot.selected.diffHash
@@ -518,26 +488,9 @@ function buildStaticShell() {
     }
   });
 
-  document.getElementById("btn-toggle-merge-tabs").addEventListener("click", () => {
-    state.mergeDiffAndCommands = !state.mergeDiffAndCommands;
-    if (state.mergeDiffAndCommands) {
-      if (state.activeTab === "diff") {
-        state.activeTab = "workbench";
-        state.workbenchFilter = "diff";
-      } else if (state.activeTab === "commands") {
-        state.activeTab = "workbench";
-        state.workbenchFilter = "commands";
-      }
-    } else if (state.activeTab === "workbench") {
-      state.activeTab = state.workbenchFilter === "commands" ? "commands" : "diff";
-    }
-    state.lastTabRenderKey = "";
-    renderAll();
-  });
-
   const autoResizeInput = () => {
     input.style.height = "auto";
-    input.style.height = `${Math.min(132, Math.max(26, input.scrollHeight))}px`;
+    input.style.height = `${Math.min(132, Math.max(24, input.scrollHeight))}px`;
   };
 
   const forkThread = async (threadId, message = "") => {
@@ -550,7 +503,7 @@ function buildStaticShell() {
         }
         state.activeTab = "live";
         state.lastTabRenderKey = "";
-        setToast(message ? "已 Fork 并发送指令" : "已 Fork 并接管实时流", "ok");
+        setToast(message ? "已 Fork 并发送" : "已 Fork 接管", "ok");
       },
       { redirectToReturnedThread: true },
     );
@@ -564,7 +517,7 @@ function buildStaticShell() {
       return;
     }
     if (!message) {
-      setToast("请输入指令内容", "err");
+      setToast("请输入指令", "err");
       return;
     }
     if (state.snapshot?.selected?.writerLocked) {
@@ -588,7 +541,7 @@ function buildStaticShell() {
         autoResizeInput();
         attachMentionsEl.value = "";
         attachImagesEl.value = "";
-        setToast(strategy === "queue" ? "已加入队列" : "已发送", "ok");
+        setToast(strategy === "queue" ? "已排队" : "已发送", "ok");
       },
     );
   };
@@ -607,7 +560,6 @@ function buildStaticShell() {
   document.getElementById("btn-steer-interrupt").addEventListener("click", () => sendSteer("interrupt"));
   document.getElementById("btn-steer-queue").addEventListener("click", () => sendSteer("queue"));
 
-  // Sidebar delegation
   document.getElementById("thread-list").addEventListener("click", (ev) => {
     const clusterHead = ev.target.closest("button[data-cluster-key]");
     if (clusterHead) {
@@ -623,7 +575,6 @@ function buildStaticShell() {
     if (item) switchToThread(item.dataset.threadId);
   });
 
-  // Unified handler for topbar actions & notice strips
   const handleActionClick = async (ev) => {
     const moreToggle = ev.target.closest("button[data-toggle-more]");
     if (moreToggle) {
@@ -641,6 +592,14 @@ function buildStaticShell() {
       if (cmd === "refresh") {
         state.lastTabRenderKey = "";
         pollOnce(true, { force: true });
+      } else if (cmd === "open_harness") {
+        state.activeTab = "harness";
+        state.lastTabRenderKey = "";
+        renderAll();
+      } else if (cmd === "back_live") {
+        state.activeTab = "live";
+        state.lastTabRenderKey = "";
+        renderAll();
       } else if (cmd === "toggle_live") {
         state.livePolling = !state.livePolling;
         if (state.livePolling) {
@@ -676,7 +635,7 @@ function buildStaticShell() {
     const action = btn.dataset.action;
     if (action === "interrupt") {
       await runUiAction({ action: "interrupt", threadId, turnId }, () =>
-        setToast("已停止当前回合", "ok"),
+        setToast("已停止", "ok"),
       );
     } else if (action === "attach") {
       await runUiAction({ action: "attach", threadId }, () =>
@@ -706,7 +665,7 @@ function buildStaticShell() {
       const restoreFiles = btn.dataset.restoreFiles === "true";
       await runUiAction({ action: "revert", threadId, turnId, restoreFiles }, (res) => {
         state.lastTabRenderKey = "";
-        setToast(res?.result?.filesRestored?.restored ? "已回滚对话与工作区" : "已回滚本轮对话", "ok");
+        setToast(res?.result?.filesRestored?.restored ? "已回滚对话与文件" : "已回滚本轮", "ok");
       });
     } else if (action === "handoff") {
       await runUiAction(
@@ -714,23 +673,24 @@ function buildStaticShell() {
         () => {
           state.activeTab = "live";
           state.lastTabRenderKey = "";
-          setToast("已切换到干净新线程接力", "ok");
+          setToast("已切换到干净新线程", "ok");
         },
         { redirectToReturnedThread: true },
       );
     } else if (action === "worktree_merge") {
       await runUiAction({ action: "worktree_merge", threadId, cleanup: true }, () =>
-        setToast("Worktree 已合并回主分支", "ok"),
+        setToast("Worktree 已合并", "ok"),
       );
     } else if (action === "worktree_remove") {
       await runUiAction({ action: "worktree_remove", threadId }, () =>
-        setToast("已清理 Worktree", "ok"),
+        setToast("Worktree 已清理", "ok"),
       );
     }
   };
 
   document.getElementById("topbar-actions-slot").addEventListener("click", handleActionClick);
-  document.getElementById("notice-stack").addEventListener("click", handleActionClick);
+  document.getElementById("more-menu-slot").addEventListener("click", handleActionClick);
+  document.getElementById("notice-slot").addEventListener("click", handleActionClick);
 
   document.getElementById("pending-slot").addEventListener("input", (ev) => {
     const inp = ev.target.closest("input[data-reply-req]");
@@ -759,7 +719,7 @@ function buildStaticShell() {
         { action: "respond", threadId, requestId, decision: decision || "accept", reply: draft || undefined },
         () => {
           state.replyDrafts.delete(requestId);
-          setToast(decision === "decline" ? "已退回方案修改" : "已批复方案，继续执行", "ok");
+          setToast(decision === "decline" ? "已退回修改" : "已批复方案", "ok");
         },
       );
       return;
@@ -771,7 +731,7 @@ function buildStaticShell() {
       }
       await runUiAction({ action: "respond", threadId, requestId, reply: draft }, () => {
         state.replyDrafts.delete(requestId);
-        setToast("已回复 Codex", "ok");
+        setToast("已回复", "ok");
       });
       return;
     }
@@ -785,8 +745,7 @@ function buildStaticShell() {
   });
 
   tabBodyEl.addEventListener("click", async (ev) => {
-    const inlineStop = ev.target.closest("button[data-action='interrupt']");
-    if (inlineStop) {
+    if (ev.target.closest("button[data-action='interrupt']") || ev.target.closest("button[data-ui-cmd]")) {
       await handleActionClick(ev);
       return;
     }
@@ -828,7 +787,7 @@ function buildStaticShell() {
       const threadId = reviewRejectBtn.dataset.threadId || target.threadId;
       if (!target.ready || !threadId) return;
       await runUiAction({ action: "review_reject", threadId }, () =>
-        setToast("已打回原线程修复", "ok"),
+        setToast("已打回修复", "ok"),
       );
       return;
     }
@@ -874,17 +833,17 @@ function buildStaticShell() {
         const enabled = harnessBtn.dataset.nextEnabled === "true";
         await runUiAction(
           { action: "harness_toggle", lessonId, enabled, cwd, threadId },
-          () => setToast(enabled ? "已启用规则" : "已停用规则", "ok"),
+          () => setToast(enabled ? "已启用" : "已停用", "ok"),
         );
       } else if (act === "delete") {
         await runUiAction(
           { action: "harness_delete", lessonId, cwd, threadId },
-          () => setToast("已删除规则", "ok"),
+          () => setToast("已删除", "ok"),
         );
       } else if (act === "sync_agents") {
         await runUiAction(
           { action: "harness_sync_agents", cwd, threadId },
-          (res) => setToast(`已同步 ${res?.result?.syncedCount ?? 0} 条规则到 AGENTS.md`, "ok"),
+          (res) => setToast(`已同步 ${res?.result?.syncedCount ?? 0} 条规则`, "ok"),
         );
       }
     }
@@ -906,9 +865,7 @@ async function runUiAction(args, onOk, opts = {}) {
     const actionResult = res?.structuredContent?.actionResult;
     const snap = res?.structuredContent?.snapshot;
     if (actionResult && actionResult.ok === false) {
-      if (snap) {
-        applySnapshot(snap, { epoch: actionEpoch, requestedThreadId: args.threadId });
-      }
+      if (snap) applySnapshot(snap, { epoch: actionEpoch, requestedThreadId: args.threadId });
       setToast(
         actionResult.error || "操作未能完成",
         actionResult.code === "WRITER_LOCKED" ? "warn" : "err",
@@ -961,14 +918,17 @@ function updateComposerState() {
   if (btnInt) {
     btnInt.disabled = !target.ready;
     if (isLocked) {
+      btnInt.className = "btn-primary btn-send-pill";
       btnInt.innerHTML = `${icon("fork", 12)}<span>Fork 发送</span>`;
       btnInt.title = "基于完整上下文在共享守护进程 Fork 并发送";
     } else if (running) {
+      btnInt.className = "btn-primary btn-send-pill";
       btnInt.innerHTML = `${icon("bolt", 12)}<span>打断发送</span>`;
       btnInt.title = "立即打断当前命令并发送（⌘↵）";
     } else {
-      btnInt.innerHTML = `${icon("arrowUp", 13)}<span>发送</span>`;
-      btnInt.title = "发送指令（⌘↵）";
+      btnInt.className = "btn-primary btn-send-circle";
+      btnInt.innerHTML = icon("arrowUp", 14);
+      btnInt.title = "发送（⌘↵）";
     }
   }
   if (btnQ) {
@@ -993,32 +953,20 @@ function renderAll() {
 
   const sel = snap.selected;
   const selRunning = isRunningStatus(sel?.turnStatus);
-  if (!snap.daemon?.connected) {
-    daemonDot.className = "dot dot-danger";
-  } else if (sel?.pendingRequests?.length > 0 || sel?.writerLocked) {
-    daemonDot.className = "dot dot-warn";
-  } else if (selRunning) {
-    daemonDot.className = "dot dot-pulse";
-  } else {
-    daemonDot.className = "dot dot-live";
-  }
+  if (!snap.daemon?.connected) daemonDot.className = "dot dot-danger";
+  else if (sel?.pendingRequests?.length > 0 || sel?.writerLocked) daemonDot.className = "dot dot-warn";
+  else if (selRunning) daemonDot.className = "dot dot-pulse";
+  else daemonDot.className = "dot dot-live";
 
   const daemonInfo = snap.daemon?.connected
     ? `${snap.daemon.activeTransport || "daemon"}${snap.daemon.daemonVersion ? ` v${snap.daemon.daemonVersion}` : ""}`
     : "Daemon 未连接";
   titleText.textContent = sel ? sel.name || sel.threadId.slice(0, 12) : "Codex Live";
-  titleBtn.title = [
-    sel?.name || sel?.threadId || "Codex Live",
-    sel?.cwd || "",
-    daemonInfo,
-    state.livePolling ? "实时同步中" : "已暂停自动刷新",
-  ]
+  titleBtn.title = [sel?.name || sel?.threadId || "Codex Live", sel?.cwd || "", daemonInfo]
     .filter(Boolean)
     .join(" · ");
 
-  if (alertPip) {
-    alertPip.classList.toggle("hidden", !(snap.counts?.pendingApprovals > 0));
-  }
+  if (alertPip) alertPip.classList.toggle("hidden", !(snap.counts?.pendingApprovals > 0));
 
   renderRecentCwdOptions(snap);
   renderThreadLists(snap);
@@ -1043,28 +991,16 @@ function renderThreadLists(snap) {
     filter: state.sidebarFilter,
     query: state.sidebarQuery,
   });
-  const matchedTotal = groups.reduce((acc, g) => acc + g.threads.length, 0);
-
-  const countEl = document.getElementById("sidebar-count");
-  if (countEl) countEl.textContent = `${matchedTotal}`;
 
   const listEl = document.getElementById("thread-list");
   if (!listEl) return;
 
   if (threads.length === 0) {
-    listEl.innerHTML = `
-      <div class="empty-state" style="padding:28px 12px">
-        <div>暂无会话，点右上角「新建」开始</div>
-      </div>
-    `;
+    listEl.innerHTML = `<div class="empty-state" style="padding:28px 12px"><div>暂无会话</div></div>`;
     return;
   }
   if (groups.length === 0) {
-    listEl.innerHTML = `
-      <div class="empty-state" style="padding:28px 12px">
-        <div>没有匹配的会话</div>
-      </div>
-    `;
+    listEl.innerHTML = `<div class="empty-state" style="padding:28px 12px"><div>没有匹配的会话</div></div>`;
     return;
   }
 
@@ -1099,11 +1035,8 @@ function renderThreadLists(snap) {
                       ? "dot dot-live"
                       : "dot dot-idle";
               const title = t.name || t.preview || t.id.slice(0, 12);
-              const tip = [title, t.model || "", t.worktreeBranch ? `worktree:${t.worktreeBranch}` : ""]
-                .filter(Boolean)
-                .join(" · ");
               return `
-                <button type="button" class="thread-item ${active} ${forkCls}" data-thread-id="${esc(t.id)}" title="${esc(tip)}">
+                <button type="button" class="thread-item ${active} ${forkCls}" data-thread-id="${esc(t.id)}" title="${esc(title)}">
                   <span class="thread-item-main">
                     ${t._isForkChild ? icon("corner", 11) : ""}
                     <span class="${dotCls}"></span>
@@ -1132,64 +1065,114 @@ function renderThreadLists(snap) {
     .join("");
 }
 
+/**
+ * Collect prioritized contextual notices: only the #1 highest-priority strip is shown
+ * above the canvas; any lower-priority notices are tucked into the `···` menu.
+ */
+function buildPrioritizedNotices(sel, { boundAttrs, disabledAttr, forkBtnText }) {
+  if (!sel) return { primaryHtml: "", tuckedMenuItems: [] };
+  const running = isRunningStatus(sel.turnStatus);
+  const ctxPct = sel.contextUsage?.fillPercent;
+  const list = [];
+
+  if (sel.writerLocked) {
+    list.push({
+      strip: `
+        <div class="whisper-strip warn">
+          <div class="whisper-strip-copy">${icon("lock", 13)}<span>Desktop 占用写锁，建议 Fork 继续</span></div>
+          <div class="whisper-strip-actions">
+            <button type="button" class="btn-primary btn-xs" data-action="fork" ${boundAttrs} ${disabledAttr}><span data-fork-text="1">${esc(forkBtnText)}</span></button>
+            <button type="button" class="btn-ghost btn-xs" data-action="attach" ${boundAttrs} ${disabledAttr}>重试</button>
+          </div>
+        </div>
+      `,
+      menuItem: `<button type="button" class="menu-item warn" data-action="fork" ${boundAttrs} ${disabledAttr}>${icon("fork", 13)}<span>Fork 解除桌面写锁</span></button>`,
+    });
+  }
+  if (ctxPct != null && ctxPct >= 85 && sel.source === "supervised") {
+    list.push({
+      strip: `
+        <div class="whisper-strip warn">
+          <div class="whisper-strip-copy">${icon("compress", 13)}<span>上下文占用 ${ctxPct}%，建议原地压缩</span></div>
+          <div class="whisper-strip-actions">
+            <button type="button" class="btn-warn btn-xs" data-action="compact" ${boundAttrs} ${disabledAttr}>立即压缩</button>
+          </div>
+        </div>
+      `,
+      menuItem: `<button type="button" class="menu-item warn" data-action="compact" ${boundAttrs} ${disabledAttr}>${icon("compress", 13)}<span>上下文高压 (${ctxPct}%) · 压缩</span></button>`,
+    });
+  }
+  if (sel.suggestHandoff && sel.source === "supervised" && !running) {
+    list.push({
+      strip: `
+        <div class="whisper-strip warn">
+          <div class="whisper-strip-copy">${icon("handoff", 13)}<span>已触发 ${sel.failureSignalCount} 次纠偏/异常，可一键干净接力</span></div>
+          <div class="whisper-strip-actions">
+            <button type="button" class="btn-primary btn-xs" data-action="handoff" ${boundAttrs} ${disabledAttr}>干净接力</button>
+          </div>
+        </div>
+      `,
+      menuItem: `<button type="button" class="menu-item warn" data-action="handoff" ${boundAttrs} ${disabledAttr}>${icon("handoff", 13)}<span>建议干净换人接力</span></button>`,
+    });
+  }
+  if (sel.worktree && !sel.worktree.cleanedUp) {
+    list.push({
+      strip: `
+        <div class="whisper-strip info">
+          <div class="whisper-strip-copy">${icon("branch", 13)}<span>Worktree <span class="mono">${esc(sel.worktree.branch)}</span></span></div>
+          <div class="whisper-strip-actions">
+            <button type="button" class="btn-success btn-xs" data-action="worktree_merge" ${boundAttrs} ${disabledAttr}>合并回主干</button>
+            <button type="button" class="btn-ghost btn-xs" data-action="worktree_remove" ${boundAttrs} ${disabledAttr}>清理</button>
+          </div>
+        </div>
+      `,
+      menuItem: `<button type="button" class="menu-item" data-action="worktree_merge" ${boundAttrs} ${disabledAttr}>${icon("merge", 13)}<span>合并 Worktree (${esc(sel.worktree.branch)})</span></button>`,
+    });
+  }
+
+  return {
+    primaryHtml: list[0]?.strip || "",
+    tuckedMenuItems: list.slice(1).map((item) => item.menuItem),
+  };
+}
+
 function renderSelectedThread(snap) {
   const sel = snap.selected;
   const topbarActions = document.getElementById("topbar-actions-slot");
-  const quietMeta = document.getElementById("quiet-meta");
-  const noticeStack = document.getElementById("notice-stack");
+  const moreMenuSlot = document.getElementById("more-menu-slot");
+  const noticeSlot = document.getElementById("notice-slot");
   const pendingSlot = document.getElementById("pending-slot");
   const tabBody = document.getElementById("tab-body");
 
   const fCount = sel?.diffStats?.files?.length || 0;
   const cCount = sel?.commands?.length || 0;
-  const lCount = snap.harness?.lessons?.length || 0;
   const wbTotal = fCount + cCount;
 
-  const mergeBtn = document.getElementById("btn-toggle-merge-tabs");
-  if (mergeBtn) {
-    mergeBtn.innerHTML = state.mergeDiffAndCommands ? icon("columns", 13) : icon("layers", 13);
-    mergeBtn.title = state.mergeDiffAndCommands
-      ? "拆分「Diff」与「终端」为独立标签"
-      : "合并「Diff」与「终端」为一个标签";
-  }
-
-  for (const btn of document.querySelectorAll("#tabs-bar .tab-btn")) {
+  for (const btn of document.querySelectorAll("#tabs-bar .nav-seg-btn")) {
     const k = btn.dataset.tab;
     if (k === "workbench") {
-      btn.classList.toggle("hidden", !state.mergeDiffAndCommands);
-      btn.innerHTML = wbTotal > 0 ? `Diff &amp; 终端 <span class="tab-count">${wbTotal}</span>` : "Diff &amp; 终端";
-    } else if (k === "diff") {
-      btn.classList.toggle("hidden", state.mergeDiffAndCommands);
-      btn.innerHTML = fCount > 0 ? `Diff <span class="tab-count">${fCount}</span>` : "Diff";
-    } else if (k === "commands") {
-      btn.classList.toggle("hidden", state.mergeDiffAndCommands);
-      btn.innerHTML = cCount > 0 ? `终端 <span class="tab-count">${cCount}</span>` : "终端";
-    } else if (k === "harness") {
-      btn.innerHTML = lCount > 0 ? `治理 <span class="tab-count">${lCount}</span>` : "治理";
+      btn.innerHTML = wbTotal > 0 ? `变更 <span class="tab-count">${wbTotal}</span>` : "变更";
     }
     btn.classList.toggle("active", k === state.activeTab);
   }
 
   if (!sel) {
     updateComposerState();
-    topbarActions.innerHTML = renderMoreMenuPopover(null, true);
-    quietMeta.innerHTML = "";
-    noticeStack.innerHTML = "";
+    topbarActions.innerHTML = "";
+    moreMenuSlot.innerHTML = renderMoreMenuPopover(snap, null, true, []);
+    noticeSlot.innerHTML = "";
     pendingSlot.innerHTML = "";
     state.lastTabRenderKey = "";
     tabBody.innerHTML = `
       <div class="empty-state">
-        <div class="empty-state-icon">${icon("spark", 18)}</div>
-        <div>点击左上角打开历史会话，或点击右上角「新建」启动一个新的 Codex 会话。</div>
+        <div class="empty-state-icon">${icon("spark", 17)}</div>
+        <div>点击左上角打开历史会话，或点击右上角「+」新建会话。</div>
       </div>
     `;
     return;
   }
 
   const running = isRunningStatus(sel.turnStatus);
-  const ctxPct = sel.contextUsage?.fillPercent;
-  const diffAdded = sel.diffStats?.addedLines || 0;
-  const diffRemoved = sel.diffStats?.removedLines || 0;
   const actionsReady = getActionTarget(state).ready;
   const disabledAttr = actionsReady ? "" : "disabled";
   const boundAttrs = `data-thread-id="${esc(sel.threadId)}" data-turn-id="${esc(sel.turnId || "")}"`;
@@ -1197,7 +1180,7 @@ function renderSelectedThread(snap) {
   const forkBtnText = hasDraft ? "Fork 并发送" : "Fork 接管";
   updateComposerState();
 
-  // Single contextual primary button in topbar (only when needed) + sleek `···` menu
+  // Only show urgent primary action on surface (Stop when running; Fork/Attach when passive)
   let primaryBtn = "";
   if (sel.canAttach) {
     if (sel.writerLocked || sel.desktopOwned) {
@@ -1208,82 +1191,18 @@ function renderSelectedThread(snap) {
   } else if (running && !sel.writerLocked) {
     primaryBtn = `<button type="button" class="btn-danger btn-xs" data-action="interrupt" ${boundAttrs} ${disabledAttr}>${icon("stop", 11)}<span>停止</span></button>`;
   }
+  topbarActions.innerHTML = primaryBtn;
 
-  topbarActions.innerHTML = `${primaryBtn}${renderMoreMenuPopover(sel, actionsReady)}`;
+  const { primaryHtml, tuckedMenuItems } = buildPrioritizedNotices(sel, {
+    boundAttrs,
+    disabledAttr,
+    forkBtnText,
+  });
+  noticeSlot.innerHTML = primaryHtml;
+  moreMenuSlot.innerHTML = renderMoreMenuPopover(snap, sel, actionsReady, tuckedMenuItems);
 
-  // Whisper-quiet single-line telemetry on subbar right
-  const metaBits = [];
-  if (sel.model) metaBits.push(`<span class="mono meta-hide-sm">${esc(sel.model)}</span>`);
-  if (diffAdded || diffRemoved) {
-    metaBits.push(
-      `<span class="mono"><span class="diff-plus">+${diffAdded}</span> <span class="diff-minus">-${diffRemoved}</span></span>`,
-    );
-  }
-  if (ctxPct != null) {
-    metaBits.push(
-      ctxPct >= 85
-        ? `<span class="tag tag-danger mono">${ctxPct}%</span>`
-        : `<span class="mono meta-hide-sm">${ctxPct}%</span>`,
-    );
-  }
-  if (sel.completionGate?.enabled) {
-    const cg = sel.completionGate;
-    metaBits.push(
-      `<span class="tag ${cg.passed ? "tag-live" : cg.retriesExhausted ? "tag-danger" : "tag-warn"}">${cg.passed ? "验货通过" : cg.retriesExhausted ? "验货未过" : "验货门禁"}</span>`,
-    );
-  }
-  quietMeta.innerHTML = metaBits.join('<span class="sep meta-hide-sm">·</span>');
-
-  // Slim one-line contextual notices (only rendered when truly actionable)
-  const notices = [];
-  if (sel.writerLocked) {
-    notices.push(`
-      <div class="whisper-strip warn">
-        <div class="whisper-strip-copy">${icon("lock", 13)}<span>Desktop 占用写锁，建议 Fork 到共享守护进程继续</span></div>
-        <div class="whisper-strip-actions">
-          <button type="button" class="btn-primary btn-xs" data-action="fork" ${boundAttrs} ${disabledAttr}><span data-fork-text="1">${esc(forkBtnText)}</span></button>
-          <button type="button" class="btn-ghost btn-xs" data-action="attach" ${boundAttrs} ${disabledAttr}>重试</button>
-        </div>
-      </div>
-    `);
-  }
-  if (sel.worktree && !sel.worktree.cleanedUp) {
-    notices.push(`
-      <div class="whisper-strip info">
-        <div class="whisper-strip-copy">${icon("branch", 13)}<span>Worktree <span class="mono">${esc(sel.worktree.branch)}</span></span></div>
-        <div class="whisper-strip-actions">
-          <button type="button" class="btn-success btn-xs" data-action="worktree_merge" ${boundAttrs} ${disabledAttr}>合并回主干</button>
-          <button type="button" class="btn-ghost btn-xs" data-action="worktree_remove" ${boundAttrs} ${disabledAttr}>清理</button>
-        </div>
-      </div>
-    `);
-  }
-  if (ctxPct != null && ctxPct >= 85 && sel.source === "supervised") {
-    notices.push(`
-      <div class="whisper-strip warn">
-        <div class="whisper-strip-copy">${icon("compress", 13)}<span>上下文占用 ${ctxPct}%，建议原地压缩</span></div>
-        <div class="whisper-strip-actions">
-          <button type="button" class="btn-warn btn-xs" data-action="compact" ${boundAttrs} ${disabledAttr}>立即压缩</button>
-        </div>
-      </div>
-    `);
-  }
-  if (sel.suggestHandoff && sel.source === "supervised" && !running) {
-    notices.push(`
-      <div class="whisper-strip warn">
-        <div class="whisper-strip-copy">${icon("handoff", 13)}<span>已触发 ${sel.failureSignalCount} 次纠偏/异常，可一键干净换人接力</span></div>
-        <div class="whisper-strip-actions">
-          <button type="button" class="btn-primary btn-xs" data-action="handoff" ${boundAttrs} ${disabledAttr}>干净接力</button>
-        </div>
-      </div>
-    `);
-  }
-  noticeStack.innerHTML = notices.join("");
-
-  // Pending approvals / plan gate
   renderPendingZone(sel, pendingSlot, actionsReady, boundAttrs, disabledAttr);
 
-  // Render active tab body only when data changes
   const nextKey = computeTabRenderKey(sel, snap.harness);
   if (nextKey === state.lastTabRenderKey) return;
   state.lastTabRenderKey = nextKey;
@@ -1299,16 +1218,12 @@ function renderSelectedThread(snap) {
     inner = renderLiveTab(sel, boundAttrs, disabledAttr);
   } else if (state.activeTab === "workbench") {
     inner = renderWorkbenchTab(sel);
-  } else if (state.activeTab === "diff") {
-    inner = renderDiffTab(sel);
-  } else if (state.activeTab === "commands") {
-    inner = renderCommandsTab(sel);
   } else {
     inner = renderHarnessTab(sel, snap.harness);
   }
   tabBody.innerHTML = `<div class="canvas-col">${inner}</div>`;
 
-  if (nearBottom && isRunningStatus(sel.turnStatus) && state.activeTab === "live") {
+  if (nearBottom && running && state.activeTab === "live") {
     tabBody.scrollTop = tabBody.scrollHeight;
   } else {
     tabBody.scrollTop = prevScrollTop;
@@ -1324,7 +1239,7 @@ function renderSelectedThread(snap) {
   }
 }
 
-function renderMoreMenuPopover(sel, actionsReady) {
+function renderMoreMenuPopover(snap, sel, actionsReady, tuckedMenuItems = []) {
   const running = isRunningStatus(sel?.turnStatus);
   const idleDisabled = !sel || !actionsReady || running ? "disabled" : "";
   const disabledAttr = !sel || !actionsReady ? "disabled" : "";
@@ -1333,6 +1248,32 @@ function renderMoreMenuPopover(sel, actionsReady) {
     : "";
   const reviewAsk = sel
     ? `请审查 Codex 会话 ${sel.threadId}（${sel.name || "unnamed"}，状态 ${sel.turnStatus}，目录 ${sel.cwd || ""}），给出下一步决策或接管处理。`
+    : "";
+
+  const lCount = snap?.harness?.lessons?.length || 0;
+  const ctxPct = sel?.contextUsage?.fillPercent;
+  const diffAdded = sel?.diffStats?.addedLines || 0;
+  const diffRemoved = sel?.diffStats?.removedLines || 0;
+  const showMorePip = tuckedMenuItems.length > 0 || !state.livePolling;
+
+  const metaParts = [];
+  if (sel?.model) metaParts.push(esc(sel.model));
+  if (ctxPct != null) metaParts.push(`Ctx ${ctxPct}%`);
+  if (diffAdded || diffRemoved) {
+    metaParts.push(`<span class="diff-plus">+${diffAdded}</span> <span class="diff-minus">-${diffRemoved}</span>`);
+  }
+  const metaBlock = sel
+    ? `
+      <div class="menu-meta-block">
+        <div class="menu-meta-primary">${metaParts.join(" · ") || esc(sel.source || "codex")}</div>
+        ${sel.cwd ? `<div class="menu-meta-path" title="${esc(sel.cwd)}">${esc(shortCwd(sel.cwd))}</div>` : ""}
+      </div>
+      <div class="menu-divider"></div>
+    `
+    : "";
+
+  const tuckedBlock = tuckedMenuItems.length
+    ? `${tuckedMenuItems.join("")}<div class="menu-divider"></div>`
     : "";
 
   const threadItems = sel && !sel.canAttach
@@ -1350,19 +1291,21 @@ function renderMoreMenuPopover(sel, actionsReady) {
         `<button type="button" class="menu-item danger" data-action="detach" ${boundAttrs} ${disabledAttr}>${icon("x", 13)}<span>解除监工</span></button>`,
       ]
     : sel && sel.canAttach && sel.desktopOwned && !sel.writerLocked
-      ? [
-          `<button type="button" class="menu-item" data-action="attach" ${boundAttrs} ${disabledAttr}>${icon("play", 13)}<span>直接接管实时流</span></button>`,
-        ]
+      ? [`<button type="button" class="menu-item" data-action="attach" ${boundAttrs} ${disabledAttr}>${icon("play", 13)}<span>直接接管实时流</span></button>`]
       : [];
 
   return `
-    <div class="more-menu-wrap">
-      <button id="btn-more-menu" type="button" class="btn-icon" data-toggle-more="1" title="更多操作" aria-haspopup="menu" aria-expanded="${state.moreMenuOpen ? "true" : "false"}">${icon("dots", 15)}</button>
-      <div id="more-actions-menu" class="more-menu ${state.moreMenuOpen ? "" : "hidden"}" role="menu">
-        <button type="button" class="menu-item" data-ui-cmd="refresh">${icon("refresh", 13)}<span>立即刷新</span></button>
-        <button type="button" class="menu-item" data-ui-cmd="toggle_live">${state.livePolling ? icon("pause", 13) : icon("play", 13)}<span>${state.livePolling ? "暂停实时同步" : "恢复实时同步"}</span><span class="menu-hint">${state.livePolling ? "开" : "关"}</span></button>
-        ${threadItems.length ? `<div class="menu-divider"></div>${threadItems.filter(Boolean).join("")}` : ""}
-      </div>
+    <button id="btn-more-menu" type="button" class="btn-icon" data-toggle-more="1" title="更多操作与会话信息" aria-haspopup="menu" aria-expanded="${state.moreMenuOpen ? "true" : "false"}">
+      ${icon("dots", 15)}
+      ${showMorePip ? `<span class="icon-pip"></span>` : ""}
+    </button>
+    <div id="more-actions-menu" class="more-menu ${state.moreMenuOpen ? "" : "hidden"}" role="menu">
+      ${metaBlock}
+      ${tuckedBlock}
+      <button type="button" class="menu-item" data-ui-cmd="open_harness">${icon("shield", 13)}<span>治理（错题本与事件）</span>${lCount > 0 ? `<span class="menu-hint">${lCount}</span>` : ""}</button>
+      <button type="button" class="menu-item" data-ui-cmd="refresh">${icon("refresh", 13)}<span>立即刷新</span></button>
+      <button type="button" class="menu-item" data-ui-cmd="toggle_live">${state.livePolling ? icon("pause", 13) : icon("play", 13)}<span>${state.livePolling ? "暂停实时同步" : "恢复实时同步"}</span><span class="menu-hint">${state.livePolling ? "开" : "关"}</span></button>
+      ${threadItems.length ? `<div class="menu-divider"></div>${threadItems.filter(Boolean).join("")}` : ""}
     </div>
   `;
 }
@@ -1410,7 +1353,7 @@ function renderPendingZone(sel, pendingSlot, actionsReady, boundAttrs, disabledA
                 JSON.stringify(req.details || {}, null, 2);
 
           const titleIcon = isPlanGate ? icon("blueprint", 13) : isAsk ? icon("chat", 13) : icon("alert", 13);
-          const askArchitectText = `Codex 会话 ${sel.threadId} 触发待处理请求（${req.kind}）：${req.summary}。请帮我决策或直接回复。`;
+          const askArchitectText = `Codex 会话 ${sel.threadId} 触发待处理请求（${req.kind}）：${req.summary}。请帮我决策或回复。`;
 
           return `
             <div class="pending-card">
@@ -1419,7 +1362,7 @@ function renderPendingZone(sel, pendingSlot, actionsReady, boundAttrs, disabledA
                 <span class="tag tag-warn">${esc(isPlanGate ? "待审图" : isAsk ? "待回复" : "待审批")}</span>
               </div>
               <pre class="pending-body">${esc(body)}</pre>
-              <input class="pending-input" type="text" data-reply-req="${esc(req.requestId)}" value="${esc(draft)}" placeholder="${isPlanGate ? "可选批注或修改要求…" : isAsk ? "输入给 Codex 的回复…" : "可选：审批后附带纠偏说明…"}" />
+              <input class="pending-input" type="text" data-reply-req="${esc(req.requestId)}" value="${esc(draft)}" placeholder="${isPlanGate ? "可选批注或修改要求…" : isAsk ? "输入回复…" : "可选：审批后附带纠偏说明…"}" />
               <div class="pending-actions">
                 ${
                   isPlanGate
@@ -1464,7 +1407,6 @@ function computeTabRenderKey(sel, harness) {
     .join(",");
   return [
     state.activeTab,
-    state.mergeDiffAndCommands ? 1 : 0,
     state.workbenchFilter,
     sel.threadId,
     sel.turnStatus,
@@ -1479,7 +1421,6 @@ function computeTabRenderKey(sel, harness) {
     (sel.anomalies || []).length,
     sel.lastReviewReport?.completedAt || 0,
     sel.lastStructuredDelivery?.summary?.length || 0,
-    sel.completionGate ? `${sel.completionGate.passed}:${sel.completionGate.retryCount}` : "",
     cmdsSig,
     harnessSig,
     collapseSig,
@@ -1562,7 +1503,7 @@ function renderBlindReviewDisclosure(sel) {
 
   const bodyHtml = s
     ? `
-      ${s.summary ? `<div style="margin-bottom:6px;color:var(--fg-1)">${esc(s.summary)}</div>` : ""}
+      ${s.summary ? `<div style="color:var(--fg-1)">${esc(s.summary)}</div>` : ""}
       ${s.blockingBugs?.length ? `<div class="review-section-title">阻塞 Bug (${s.blockingBugs.length})</div><ul class="review-list">${s.blockingBugs.map((b) => `<li><code>${esc(b.file)}${b.line ? `:${b.line}` : ""}</code> — ${esc(b.issue)}</li>`).join("")}</ul>` : ""}
       ${s.missingEdgeCases?.length ? `<div class="review-section-title">漏测边界 (${s.missingEdgeCases.length})</div><ul class="review-list">${s.missingEdgeCases.map((e) => `<li><b>${esc(e.area)}</b>: ${esc(e.detail)}</li>`).join("")}</ul>` : ""}
       ${s.scopeViolations?.length ? `<div class="review-section-title">越界修改 (${s.scopeViolations.length})</div><ul class="review-list">${s.scopeViolations.map((v) => `<li><code>${esc(v.file)}</code>: ${esc(v.reason)}</li>`).join("")}</ul>` : ""}
@@ -1572,10 +1513,7 @@ function renderBlindReviewDisclosure(sel) {
   return `
     <div class="disclosure ${revOpen ? "open" : ""}">
       <button type="button" class="disclosure-btn" data-acc-key="${esc(revKey)}" data-acc-default="true">
-        <span class="acc-left">
-          <span class="chev">${icon("chevron", 11)}</span>
-          <span>独立盲审报告</span>
-        </span>
+        <span class="acc-left"><span class="chev">${icon("chevron", 11)}</span><span>独立盲审报告</span></span>
         <span class="acc-right"><span class="tag ${tagCls}">${esc(verdict)}</span></span>
       </button>
       ${
@@ -1622,10 +1560,10 @@ function renderStructuredDeliveryDisclosure(sel) {
       ${
         open
           ? `<div class="disclosure-body">
-              <div style="margin-bottom:6px;color:var(--fg-1)">${esc(d.summary)}</div>
+              <div style="color:var(--fg-1)">${esc(d.summary)}</div>
               ${
                 d.changedFiles?.length
-                  ? `<div class="file-chips" style="margin-bottom:6px">${d.changedFiles
+                  ? `<div class="file-chips">${d.changedFiles
                       .map((f) => {
                         const abs = f.startsWith("/") ? f : cwd ? `${cwd.replace(/\/+$/, "")}/${f}` : f;
                         return `<button type="button" class="file-chip" data-open-file="${esc(abs)}">${esc(f)}</button>`;
@@ -1684,44 +1622,7 @@ function renderLiveTab(sel, boundAttrs, disabledAttr) {
   if (sel.lastReviewReport) blocks.push(renderBlindReviewDisclosure(sel));
   if (sel.lastStructuredDelivery) blocks.push(renderStructuredDeliveryDisclosure(sel));
 
-  if (sel.plan) {
-    const planKey = `plan:${tid}`;
-    const planDefault = running || sel.plan.completedSteps < sel.plan.totalSteps;
-    const planOpen = isSectionExpanded(state, planKey, planDefault);
-    const stepsHtml = (sel.plan.steps || [])
-      .map((s) => {
-        const glyph =
-          s.status === "completed"
-            ? icon("check", 12)
-            : s.status === "inProgress"
-              ? `<span class="dot dot-pulse"></span>`
-              : icon("circle", 9);
-        return `<li class="plan-step ${esc(s.status)}"><span class="plan-dot">${glyph}</span><span>${esc(s.step)}</span></li>`;
-      })
-      .join("");
-    blocks.push(`
-      <div class="disclosure ${planOpen ? "open" : ""}">
-        <button type="button" class="disclosure-btn" data-acc-key="${esc(planKey)}" data-acc-default="${planDefault}">
-          <span class="acc-left">
-            <span class="chev">${icon("chevron", 11)}</span>
-            <span>执行计划</span>
-            ${!planOpen && sel.plan.explanation ? `<span class="acc-preview">${esc(sel.plan.explanation)}</span>` : ""}
-          </span>
-          <span class="acc-right mono">${sel.plan.totalSteps ? `${sel.plan.completedSteps}/${sel.plan.totalSteps}` : ""}</span>
-        </button>
-        ${
-          planOpen
-            ? `<div class="disclosure-body">
-                ${sel.plan.explanation ? `<div style="margin-bottom:5px;color:var(--fg-2);font-size:12px">${esc(sel.plan.explanation)}</div>` : ""}
-                ${stepsHtml ? `<ul class="plan-list">${stepsHtml}</ul>` : ""}
-              </div>`
-            : ""
-        }
-      </div>
-    `);
-  }
-
-  // Editorial box-free full scrollable conversation transcript
+  // Full scrollable editorial conversation stream
   const rawTranscript =
     Array.isArray(sel.conversationMessages) && sel.conversationMessages.length > 0
       ? sel.conversationMessages
@@ -1759,7 +1660,7 @@ function renderLiveTab(sel, boundAttrs, disabledAttr) {
           <div class="md-body">${renderSafeMarkdown(m.text)}</div>
           <div class="turn-foot">
             ${timeStr ? `<span class="mono">${esc(timeStr)}</span>` : ""}
-            <button type="button" class="turn-copy-btn" data-copy-id="${esc(copyId)}" title="复制完整回复">${icon("copy", 11)}<span>复制</span></button>
+            <button type="button" class="turn-copy-btn" data-copy-id="${esc(copyId)}" title="复制">${icon("copy", 11)}<span>复制</span></button>
           </div>
         </article>
       `;
@@ -1783,66 +1684,86 @@ function renderLiveTab(sel, boundAttrs, disabledAttr) {
     blocks.push(`<div class="stream-list">${turns.join("")}</div>`);
   }
 
-  // Subtle inline reasoning disclosure
+  // Unified quiet single-line "思考与步骤" disclosure (merges plan + reasoning, collapsed by default when idle)
   const reasoning =
     sel.streamingReasoning ||
     sel.reasoningSummaries?.[sel.reasoningSummaries.length - 1]?.text ||
     "";
-  if (reasoning) {
-    const rKey = `reasoning:${tid}`;
-    const rDefault = Boolean(sel.streamingReasoning);
-    const rOpen = isSectionExpanded(state, rKey, rDefault);
-    const rPreview = reasoning.replace(/\s+/g, " ").slice(0, 72);
-    blocks.push(`
-      <div class="disclosure ${rOpen ? "open" : ""}">
-        <button type="button" class="disclosure-btn" data-acc-key="${esc(rKey)}" data-acc-default="${rDefault}">
-          <span class="acc-left">
-            <span class="chev">${icon("chevron", 11)}</span>
-            <span>思考过程</span>
-            ${!rOpen ? `<span class="acc-preview">${esc(rPreview)}</span>` : ""}
-          </span>
-          <span class="acc-right">${sel.streamingReasoning ? "更新中" : ""}</span>
-        </button>
-        ${rOpen ? `<div class="disclosure-body"><div class="reasoning-text">${esc(reasoning)}</div></div>` : ""}
-      </div>
-    `);
-  }
-
-  // Quiet inline recent commands summary
-  const allCmds = sel.commands || [];
-  const recentCmds = allCmds.slice(-5).reverse();
-  if (recentCmds.length > 0) {
-    const grpKey = `cmdgrp:${tid}`;
-    const failCount = allCmds.filter((c) => c.exitCode !== null && c.exitCode !== 0).length;
-    const runCount = allCmds.filter((c) => c.status === "inProgress").length;
-    const grpDefault = runCount > 0 || failCount > 0;
-    const grpOpen = isSectionExpanded(state, grpKey, grpDefault);
-    const badge = runCount
-      ? `<span class="tag tag-run">运行 ${runCount}</span>`
-      : failCount
-        ? `<span class="tag tag-danger">失败 ${failCount}</span>`
-        : `<span class="mono">${allCmds.length} 条通过</span>`;
+  const hasPlan = Boolean(sel.plan && (sel.plan.steps?.length || sel.plan.explanation));
+  if (hasPlan || reasoning) {
+    const tKey = `thought:${tid}`;
+    const tDefault = Boolean(sel.streamingReasoning);
+    const tOpen = isSectionExpanded(state, tKey, tDefault);
+    const stepBadge =
+      hasPlan && sel.plan.totalSteps
+        ? `${sel.plan.completedSteps}/${sel.plan.totalSteps}`
+        : sel.streamingReasoning
+          ? "思考中"
+          : "";
+    const previewText = (sel.plan?.explanation || reasoning || "").replace(/\s+/g, " ").slice(0, 64);
+    const stepsHtml = (sel.plan?.steps || [])
+      .map((s) => {
+        const glyph =
+          s.status === "completed"
+            ? icon("check", 12)
+            : s.status === "inProgress"
+              ? `<span class="dot dot-pulse"></span>`
+              : icon("circle", 9);
+        return `<li class="plan-step ${esc(s.status)}"><span class="plan-dot">${glyph}</span><span>${esc(s.step)}</span></li>`;
+      })
+      .join("");
 
     blocks.push(`
-      <div class="disclosure ${grpOpen ? "open" : ""}">
-        <button type="button" class="disclosure-btn" data-acc-key="${esc(grpKey)}" data-acc-default="${grpDefault}">
+      <div class="disclosure ${tOpen ? "open" : ""}">
+        <button type="button" class="disclosure-btn" data-acc-key="${esc(tKey)}" data-acc-default="${tDefault}">
           <span class="acc-left">
             <span class="chev">${icon("chevron", 11)}</span>
-            ${icon("terminal", 12)}
-            <span>终端执行记录</span>
+            <span>${hasPlan ? "思考与步骤" : "思考过程"}</span>
+            ${!tOpen && previewText ? `<span class="acc-preview">${esc(previewText)}</span>` : ""}
           </span>
-          <span class="acc-right">${badge}</span>
+          <span class="acc-right mono">${esc(stepBadge)}</span>
         </button>
         ${
-          grpOpen
-            ? `<div class="disclosure-body"><div class="hairline-list">${recentCmds.map((c, i) => renderCommandRow(c, `livecmd:${tid}`, i)).join("")}</div></div>`
+          tOpen
+            ? `<div class="disclosure-body">
+                ${sel.plan?.explanation ? `<div style="font-size:12px;color:var(--fg-2)">${esc(sel.plan.explanation)}</div>` : ""}
+                ${stepsHtml ? `<ul class="plan-list">${stepsHtml}</ul>` : ""}
+                ${reasoning ? `<div class="reasoning-text">${esc(reasoning)}</div>` : ""}
+              </div>`
             : ""
         }
       </div>
     `);
   }
 
-  // Whisper-quiet live activity indicator right at bottom of stream
+  // On Live tab, surface ONLY failed commands (urgent); passed commands live cleanly in 「变更」
+  const failedCmds = (sel.commands || [])
+    .filter((c) => c.status !== "inProgress" && c.exitCode !== null && c.exitCode !== 0)
+    .slice(-3)
+    .reverse();
+  if (failedCmds.length > 0) {
+    const fKey = `failcmd:${tid}`;
+    const fOpen = isSectionExpanded(state, fKey, false);
+    blocks.push(`
+      <div class="disclosure ${fOpen ? "open" : ""}">
+        <button type="button" class="disclosure-btn" data-acc-key="${esc(fKey)}" data-acc-default="false">
+          <span class="acc-left">
+            <span class="chev">${icon("chevron", 11)}</span>
+            <span class="tag tag-danger">终端报错 ${failedCmds.length}</span>
+            <span class="acc-preview mono">${esc(cleanCommandSummary(failedCmds[0].command))}</span>
+          </span>
+          <span class="acc-right mono">exit ${esc(failedCmds[0].exitCode)}</span>
+        </button>
+        ${
+          fOpen
+            ? `<div class="disclosure-body"><div class="hairline-list">${failedCmds.map((c, i) => renderCommandRow(c, `livefail:${tid}`, i)).join("")}</div></div>`
+            : ""
+        }
+      </div>
+    `);
+  }
+
+  // Quiet inline live pulse row while actively running
   if (running) {
     const activeDesc = sel.activeItem
       ? sel.activeItem.type === "commandExecution"
@@ -1872,164 +1793,141 @@ function renderLiveTab(sel, boundAttrs, disabledAttr) {
   return blocks.join("");
 }
 
+/**
+ * Flat 1-layer 「变更」 workbench: single top filter bar + direct lists with whisper eyebrows.
+ */
 function renderWorkbenchTab(sel) {
   const tid = sel.threadId;
-  const fCount = sel.diffStats?.files?.length || 0;
-  const cCount = (sel.commands || []).length;
+  const cwd = sel.cwd || "";
+  const sections = splitUnifiedDiffByFile(sel.diff);
+  const fallbackFiles = sel.diffStats?.files || [];
+  const fCount = sections.length || fallbackFiles.length;
+  const cmds = [...(sel.commands || [])].reverse();
+  const cCount = cmds.length;
   const filter = state.workbenchFilter || "all";
+
+  const showDiff = filter === "all" || filter === "diff";
+  const showCmds = filter === "all" || filter === "commands";
+
+  const diffKeys = showDiff ? sections.map((s, idx) => `diff:${tid}:${s.file}:${idx}`) : [];
+  const cmdKeys = showCmds ? cmds.map((c, i) => `allcmd:${tid}:${c.itemId || i}`) : [];
+  const allVisibleKeys = [...diffKeys, ...cmdKeys];
+  const anyExpanded = allVisibleKeys.some((k, idx) => {
+    const isDiff = idx < diffKeys.length;
+    const def = isDiff
+      ? sections.length <= 2 || idx === 0
+      : (() => {
+          const c = cmds[idx - diffKeys.length];
+          return c && (c.status === "inProgress" || (c.exitCode !== null && c.exitCode !== 0));
+        })();
+    return isSectionExpanded(state, k, def);
+  });
 
   const toolbar = `
     <div class="wb-toolbar">
-      <div class="seg-pills" role="tablist" aria-label="Diff 与终端筛选">
+      <div class="seg-pills" role="tablist" aria-label="变更筛选">
         <button type="button" class="seg-pill-btn ${filter === "all" ? "active" : ""}" data-wb-filter="all">全部 <span class="tab-count">${fCount + cCount}</span></button>
         <button type="button" class="seg-pill-btn ${filter === "diff" ? "active" : ""}" data-wb-filter="diff">Diff <span class="tab-count">${fCount}</span></button>
         <button type="button" class="seg-pill-btn ${filter === "commands" ? "active" : ""}" data-wb-filter="commands">终端 <span class="tab-count">${cCount}</span></button>
       </div>
+      ${
+        allVisibleKeys.length > 0
+          ? `<button type="button" class="btn-ghost btn-xs" data-bulk-acc="wb" data-bulk-expand="${anyExpanded ? "false" : "true"}" data-bulk-keys="${esc(allVisibleKeys.join(","))}">${anyExpanded ? "全部折叠" : "全部展开"}</button>`
+          : ""
+      }
     </div>
   `;
 
-  if (fCount === 0 && cCount === 0 && !sel.diff) {
+  if (fCount === 0 && cCount === 0) {
     return `${toolbar}<div class="empty-state"><div class="empty-state-icon">${icon("layers", 17)}</div><div>尚无代码变更或终端输出。</div></div>`;
   }
 
   const parts = [toolbar];
-  if (filter === "all" || filter === "diff") {
-    const diffKey = `wbdiff:${tid}`;
-    const diffDef = filter === "diff" || fCount > 0 || Boolean(sel.diff);
-    const diffOpen = isSectionExpanded(state, diffKey, diffDef);
-    parts.push(`
-      <div class="disclosure ${diffOpen ? "open" : ""}">
-        <button type="button" class="disclosure-btn" data-acc-key="${esc(diffKey)}" data-acc-default="${diffDef}">
-          <span class="acc-left"><span class="chev">${icon("chevron", 11)}</span>${icon("file", 12)}<span>代码 Diff (${fCount})</span></span>
-          <span class="acc-right mono">${fCount > 0 ? `<span class="diff-plus">+${sel.diffStats?.addedLines || 0}</span> <span class="diff-minus">-${sel.diffStats?.removedLines || 0}</span>` : "0"}</span>
-        </button>
-        ${diffOpen ? `<div style="margin-top:6px;display:flex;flex-direction:column;gap:8px">${renderDiffTab(sel)}</div>` : ""}
-      </div>
-    `);
-  }
 
-  if (filter === "all" || filter === "commands") {
-    const cmdKey = `wbcmd:${tid}`;
-    const cmdDef = filter === "commands" || cCount > 0;
-    const cmdOpen = isSectionExpanded(state, cmdKey, cmdDef);
-    parts.push(`
-      <div class="disclosure ${cmdOpen ? "open" : ""}">
-        <button type="button" class="disclosure-btn" data-acc-key="${esc(cmdKey)}" data-acc-default="${cmdDef}">
-          <span class="acc-left"><span class="chev">${icon("chevron", 11)}</span>${icon("terminal", 12)}<span>终端命令 (${cCount})</span></span>
-          <span class="acc-right mono">${cCount}</span>
-        </button>
-        ${cmdOpen ? `<div style="margin-top:6px;display:flex;flex-direction:column;gap:8px">${renderCommandsTab(sel)}</div>` : ""}
-      </div>
-    `);
-  }
-  return parts.join("");
-}
-
-function renderDiffTab(sel) {
-  const tid = sel.threadId;
-  const cwd = sel.cwd || "";
-  const sections = splitUnifiedDiffByFile(sel.diff);
-  const files = sel.diffStats?.files || [];
-
-  if (sections.length === 0) {
-    if (files.length === 0) {
-      return `<div class="empty-state"><div class="empty-state-icon">${icon("file", 17)}</div><div>尚无代码 Diff。</div></div>`;
+  if (showDiff && fCount > 0) {
+    if (filter === "all") {
+      parts.push(
+        `<div class="eyebrow-row"><span>Diff</span><span class="mono"><span class="diff-plus">+${sel.diffStats?.addedLines || 0}</span> <span class="diff-minus">-${sel.diffStats?.removedLines || 0}</span></span></div>`,
+      );
     }
-    return `
-      <div class="file-chips">
-        ${files
-          .map((f) => {
-            const abs = f.startsWith("/") ? f : cwd ? `${cwd.replace(/\/+$/, "")}/${f}` : f;
-            return `<button type="button" class="file-chip" data-open-file="${esc(abs)}">${esc(f)}</button>`;
-          })
-          .join("")}
-      </div>
-    `;
-  }
-
-  const allKeys = sections.map((s, idx) => `diff:${tid}:${s.file}:${idx}`);
-  const head = `
-    <div class="section-head">
-      <span class="mono">${sections.length} 文件 · <span class="diff-plus">+${sel.diffStats?.addedLines || 0}</span> <span class="diff-minus">-${sel.diffStats?.removedLines || 0}</span></span>
-      <div class="section-head-actions">
-        <button type="button" class="btn-ghost btn-xs" data-bulk-acc="diff" data-bulk-expand="true" data-bulk-keys="${esc(allKeys.join(","))}">展开</button>
-        <button type="button" class="btn-ghost btn-xs" data-bulk-acc="diff" data-bulk-expand="false" data-bulk-keys="${esc(allKeys.join(","))}">折叠</button>
-      </div>
-    </div>
-  `;
-
-  const rows = sections
-    .map((sec, idx) => {
-      const key = allKeys[idx];
-      const def = sections.length <= 2 || idx === 0;
-      const open = isSectionExpanded(state, key, def);
-      const abs = sec.file.startsWith("/") ? sec.file : cwd ? `${cwd.replace(/\/+$/, "")}/${sec.file}` : sec.file;
-      const linesHtml = open
-        ? sec.lines
-            .filter((l) => !l.startsWith("diff --git "))
-            .map((line) => {
-              let cls = "diff-line";
-              if (line.startsWith("@@")) cls += " diff-hunk";
-              else if (line.startsWith("+") && !line.startsWith("+++")) cls += " diff-add";
-              else if (line.startsWith("-") && !line.startsWith("---")) cls += " diff-del";
-              return `<div class="${cls}">${esc(line)}</div>`;
+    if (sections.length === 0) {
+      parts.push(`
+        <div class="file-chips">
+          ${fallbackFiles
+            .map((f) => {
+              const abs = f.startsWith("/") ? f : cwd ? `${cwd.replace(/\/+$/, "")}/${f}` : f;
+              return `<button type="button" class="file-chip" data-open-file="${esc(abs)}">${esc(f)}</button>`;
             })
-            .join("")
-        : "";
-
-      const ctxBtn = canUpdateHostContext()
-        ? (() => {
-            const ctxId = registerHostContextPayload(
-              `diff:${tid}:${idx}`,
-              `Diff ${sec.file}`,
-              `[Codex Live Diff]\nThread: ${tid}\nFile: ${abs}\n\`\`\`diff\n${sec.lines.join("\n").slice(0, 8000)}\n\`\`\``,
-            );
-            return `<button type="button" class="btn-ghost btn-xs" data-ctx-id="${esc(ctxId)}" title="挂载到对话">${icon("paperclip", 11)}</button>`;
-          })()
-        : "";
-
-      return `
-        <div class="diff-row ${open ? "open" : ""}">
-          <div class="diff-row-head">
-            <button type="button" class="acc-toggle" data-acc-key="${esc(key)}" data-acc-default="${def}">
-              <span class="acc-left">
-                <span class="chev">${icon("chevron", 11)}</span>
-                <span class="diff-file-name" title="${esc(sec.file)}">${esc(sec.file)}</span>
-              </span>
-              <span class="acc-right mono">
-                <span class="diff-plus">+${sec.added}</span>
-                <span class="diff-minus">-${sec.removed}</span>
-              </span>
-            </button>
-            ${ctxBtn}
-            <button type="button" class="btn-ghost btn-xs" data-open-file="${esc(abs)}" title="打开文件">打开</button>
-          </div>
-          ${open ? `<div class="diff-view">${linesHtml}</div>` : ""}
+            .join("")}
         </div>
-      `;
-    })
-    .join("");
+      `);
+    } else {
+      const rows = sections
+        .map((sec, idx) => {
+          const key = diffKeys[idx];
+          const def = sections.length <= 2 || idx === 0;
+          const open = isSectionExpanded(state, key, def);
+          const abs = sec.file.startsWith("/") ? sec.file : cwd ? `${cwd.replace(/\/+$/, "")}/${sec.file}` : sec.file;
+          const linesHtml = open
+            ? sec.lines
+                .filter((l) => !l.startsWith("diff --git "))
+                .map((line) => {
+                  let cls = "diff-line";
+                  if (line.startsWith("@@")) cls += " diff-hunk";
+                  else if (line.startsWith("+") && !line.startsWith("+++")) cls += " diff-add";
+                  else if (line.startsWith("-") && !line.startsWith("---")) cls += " diff-del";
+                  return `<div class="${cls}">${esc(line)}</div>`;
+                })
+                .join("")
+            : "";
+          const ctxBtn = canUpdateHostContext()
+            ? (() => {
+                const ctxId = registerHostContextPayload(
+                  `diff:${tid}:${idx}`,
+                  `Diff ${sec.file}`,
+                  `[Codex Live Diff]\nThread: ${tid}\nFile: ${abs}\n\`\`\`diff\n${sec.lines.join("\n").slice(0, 8000)}\n\`\`\``,
+                );
+                return `<button type="button" class="btn-ghost btn-xs" data-ctx-id="${esc(ctxId)}" title="挂载到对话">${icon("paperclip", 11)}</button>`;
+              })()
+            : "";
 
-  return `${head}<div class="hairline-list">${rows}</div>`;
-}
-
-function renderCommandsTab(sel) {
-  const tid = sel.threadId;
-  const cmds = [...(sel.commands || [])].reverse();
-  if (cmds.length === 0) {
-    return `<div class="empty-state"><div class="empty-state-icon">${icon("terminal", 17)}</div><div>暂无终端执行记录。</div></div>`;
+          return `
+            <div class="diff-row ${open ? "open" : ""}">
+              <div class="diff-row-head">
+                <button type="button" class="acc-toggle" data-acc-key="${esc(key)}" data-acc-default="${def}">
+                  <span class="acc-left">
+                    <span class="chev">${icon("chevron", 11)}</span>
+                    <span class="diff-file-name" title="${esc(sec.file)}">${esc(sec.file)}</span>
+                  </span>
+                  <span class="acc-right mono">
+                    <span class="diff-plus">+${sec.added}</span>
+                    <span class="diff-minus">-${sec.removed}</span>
+                  </span>
+                </button>
+                ${ctxBtn}
+                <button type="button" class="btn-ghost btn-xs" data-open-file="${esc(abs)}">打开</button>
+              </div>
+              ${open ? `<div class="diff-view">${linesHtml}</div>` : ""}
+            </div>
+          `;
+        })
+        .join("");
+      parts.push(`<div class="hairline-list">${rows}</div>`);
+    }
+  } else if (filter === "diff") {
+    parts.push(`<div class="empty-state"><div class="empty-state-icon">${icon("file", 17)}</div><div>尚无代码 Diff。</div></div>`);
   }
-  const allKeys = cmds.map((c, i) => `allcmd:${tid}:${c.itemId || i}`);
-  const head = `
-    <div class="section-head">
-      <span class="mono">${cmds.length} 条命令</span>
-      <div class="section-head-actions">
-        <button type="button" class="btn-ghost btn-xs" data-bulk-acc="cmd" data-bulk-expand="true" data-bulk-keys="${esc(allKeys.join(","))}">展开</button>
-        <button type="button" class="btn-ghost btn-xs" data-bulk-acc="cmd" data-bulk-expand="false" data-bulk-keys="${esc(allKeys.join(","))}">折叠</button>
-      </div>
-    </div>
-  `;
-  return `${head}<div class="hairline-list">${cmds.map((c, i) => renderCommandRow(c, `allcmd:${tid}`, i)).join("")}</div>`;
+
+  if (showCmds && cCount > 0) {
+    if (filter === "all") {
+      parts.push(`<div class="eyebrow-row"><span>Terminal</span><span class="mono">${cCount}</span></div>`);
+    }
+    parts.push(`<div class="hairline-list">${cmds.map((c, i) => renderCommandRow(c, `allcmd:${tid}`, i)).join("")}</div>`);
+  } else if (filter === "commands") {
+    parts.push(`<div class="empty-state"><div class="empty-state-icon">${icon("terminal", 17)}</div><div>暂无终端执行记录。</div></div>`);
+  }
+
+  return parts.join("");
 }
 
 function renderHarnessTab(sel, harness) {
@@ -2038,69 +1936,65 @@ function renderHarnessTab(sel, harness) {
   const roi = harness?.roi || {
     totalBlocked: 0,
     enabledLessons: lessons.filter((l) => l.enabled !== false).length,
-    staleLessonIds: [],
   };
   const events = [...(sel.events || [])].reverse().slice(0, 30);
 
-  const hKey = `harness:${tid}`;
-  const hOpen = isSectionExpanded(state, hKey, true);
-  const eKey = `events:${tid}`;
-  const eOpen = isSectionExpanded(state, eKey, events.length > 0 && events.length <= 10);
-
-  const roiBar = `
-    <div class="roi-bar">
-      <span class="inline-icon">${icon("shield", 13)}<span>已拦截 <b style="color:var(--fg-1)">${roi.totalBlocked || 0}</b> 次同类错误 · ${roi.enabledLessons || 0} 条规则生效</span></span>
+  const subHead = `
+    <div class="subview-head">
+      <div class="subview-title">
+        <button type="button" class="btn-ghost btn-xs" data-ui-cmd="back_live">${icon("arrowLeft", 13)}<span>返回</span></button>
+        <span>治理 · 错题本与事件</span>
+      </div>
       ${harness?.cwd ? `<button type="button" class="btn-outline btn-xs" data-harness-action="sync_agents">同步 AGENTS.md</button>` : ""}
     </div>
   `;
 
-  const harnessSec = `
-    <div class="disclosure ${hOpen ? "open" : ""}">
-      <button type="button" class="disclosure-btn" data-acc-key="${esc(hKey)}" data-acc-default="true">
-        <span class="acc-left"><span class="chev">${icon("chevron", 11)}</span><span>错题本规则 (${lessons.length})</span></span>
-        <span class="acc-right">Harness</span>
-      </button>
+  const roiBar = `
+    <div class="roi-bar">
+      <span class="inline-icon">${icon("shield", 13)}<span>已拦截 <b style="color:var(--fg-1)">${roi.totalBlocked || 0}</b> 次同类错误 · ${roi.enabledLessons || 0} 条规则生效</span></span>
+      <span class="mono" style="font-size:11px;color:var(--fg-3)">自动放行 ${sel.autoApprovedCount || 0}</span>
+    </div>
+  `;
+
+  const lessonsBlock = `
+    <div class="eyebrow-row"><span>Harness 规则</span><span class="mono">${lessons.length}</span></div>
+    <div class="hairline-list">
       ${
-        hOpen
-          ? `<div class="hairline-list" style="margin-top:6px">
-              ${
-                lessons.length === 0
-                  ? `<div class="empty-state" style="padding:20px">暂无沉淀规则。</div>`
-                  : lessons
-                      .map((l) => {
-                        const enabled = l.enabled !== false;
-                        return `
-                          <div class="lesson-row" style="opacity:${enabled ? 1 : 0.48}">
-                            <div class="lesson-top">
-                              <div class="lesson-tags">
-                                <span class="tag">${esc(l.scope)}</span>
-                                <span class="tag">${esc(l.category)}</span>
-                                ${l.severity === "high" ? `<span class="tag tag-danger">high</span>` : ""}
-                                ${(l.blockedCount || 0) > 0 ? `<span class="tag tag-live">拦截 ×${l.blockedCount}</span>` : ""}
-                              </div>
-                              <div>
-                                <button type="button" class="btn-ghost btn-xs" data-harness-action="toggle" data-lesson-id="${esc(l.id)}" data-next-enabled="${!enabled}">${enabled ? "停用" : "启用"}</button>
-                                <button type="button" class="btn-ghost btn-xs" data-harness-action="delete" data-lesson-id="${esc(l.id)}">删除</button>
-                              </div>
-                            </div>
-                            <div class="lesson-rule">${esc(l.rule)}</div>
-                            ${l.mistake ? `<div class="lesson-sub">曾犯：${esc(l.mistake)}</div>` : ""}
-                          </div>
-                        `;
-                      })
-                      .join("")
-              }
-            </div>`
-          : ""
+        lessons.length === 0
+          ? `<div class="empty-state" style="padding:20px">暂无沉淀规则。</div>`
+          : lessons
+              .map((l) => {
+                const enabled = l.enabled !== false;
+                return `
+                  <div class="lesson-row" style="opacity:${enabled ? 1 : 0.45}">
+                    <div class="lesson-top">
+                      <div class="lesson-tags">
+                        <span class="tag">${esc(l.scope)}</span>
+                        <span class="tag">${esc(l.category)}</span>
+                        ${l.severity === "high" ? `<span class="tag tag-danger">high</span>` : ""}
+                        ${(l.blockedCount || 0) > 0 ? `<span class="tag tag-live">拦截 ×${l.blockedCount}</span>` : ""}
+                      </div>
+                      <div>
+                        <button type="button" class="btn-ghost btn-xs" data-harness-action="toggle" data-lesson-id="${esc(l.id)}" data-next-enabled="${!enabled}">${enabled ? "停用" : "启用"}</button>
+                        <button type="button" class="btn-ghost btn-xs" data-harness-action="delete" data-lesson-id="${esc(l.id)}">删除</button>
+                      </div>
+                    </div>
+                    <div class="lesson-rule">${esc(l.rule)}</div>
+                    ${l.mistake ? `<div class="lesson-sub">曾犯：${esc(l.mistake)}</div>` : ""}
+                  </div>
+                `;
+              })
+              .join("")
       }
     </div>
   `;
 
-  const eventsSec = `
+  const eKey = `events:${tid}`;
+  const eOpen = isSectionExpanded(state, eKey, events.length > 0 && events.length <= 8);
+  const eventsBlock = `
     <div class="disclosure ${eOpen ? "open" : ""}">
-      <button type="button" class="disclosure-btn" data-acc-key="${esc(eKey)}" data-acc-default="${events.length > 0 && events.length <= 10}">
-        <span class="acc-left"><span class="chev">${icon("chevron", 11)}</span><span>Watchdog 事件 (${events.length})</span></span>
-        <span class="acc-right mono">自动放行 ${sel.autoApprovedCount || 0}</span>
+      <button type="button" class="disclosure-btn" data-acc-key="${esc(eKey)}" data-acc-default="${events.length > 0 && events.length <= 8}">
+        <span class="acc-left"><span class="chev">${icon("chevron", 11)}</span><span>Watchdog 事件流 (${events.length})</span></span>
       </button>
       ${
         eOpen
@@ -2125,7 +2019,7 @@ function renderHarnessTab(sel, harness) {
     </div>
   `;
 
-  return `${roiBar}${harnessSec}${eventsSec}`;
+  return `${subHead}${roiBar}${lessonsBlock}${eventsBlock}`;
 }
 
 async function pollOnce(manual = false, { force = false } = {}) {
@@ -2147,10 +2041,7 @@ async function pollOnce(manual = false, { force = false } = {}) {
   try {
     const res = await host.callTool("codex_ui_snapshot", {
       threadId: requestedThreadId,
-      includeDiff:
-        state.activeTab === "diff" ||
-        state.activeTab === "workbench" ||
-        state.activeTab === "live",
+      includeDiff: state.activeTab === "workbench" || state.activeTab === "live",
       lastDiffHash: cachedHashForThread,
       lastSeq,
       forceRefresh: manual,
@@ -2206,11 +2097,8 @@ async function bootstrap() {
   const conn = await host.connect();
   state.hostCapabilities = conn?.capabilities || host.getHostCapabilities() || {};
 
-  if (!state.snapshot) {
-    await pollOnce(false);
-  } else {
-    schedulePoll(900);
-  }
+  if (!state.snapshot) await pollOnce(false);
+  else schedulePoll(900);
 }
 
 bootstrap().catch((err) => {
