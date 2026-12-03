@@ -18,6 +18,9 @@ export function createMonitorUiState() {
     actionBusy: false,
     toast: { text: "", kind: "" },
     replyDrafts: new Map(),
+    diffCommentsByThread: new Map(), // threadId -> [{ id, file, line, side, code, body }]
+    activeDiffComment: null, // { threadId, file, line, side, code } | null
+    diffCommentDraft: "",
     collapseOverrides: new Map(),
     lastPendingKey: "",
     lastTabRenderKey: "",

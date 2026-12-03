@@ -120,9 +120,16 @@ function highlightInlineChangePair(oldText, newText) {
 /**
  * Render a single file's diff lines as a GitHub-style unified diff table
  * with old/new line-number gutters, +/- markers, red/green line shading,
- * and intra-line changed-span highlights.
+ * intra-line changed-span highlights, and optional inline PR review comments.
  */
-export function renderGitHubDiffTable(lines = []) {
+export function renderGitHubDiffTable(lines = [], options = {}) {
+  const {
+    file = "",
+    comments = [],
+    activeAnchor = null,
+    draftText = "",
+    locked = false,
+  } = options || {};
   const rows = [];
   let oldLine = 1;
   let newLine = 1;
@@ -206,20 +213,132 @@ export function renderGitHubDiffTable(lines = []) {
     i = addEnd > delEnd ? addEnd : delEnd;
   }
 
-  const trs = rows.map((r) => {
+  const commentsByAnchor = new Map();
+  for (const c of comments) {
+    if (!c || (file && c.file !== file)) continue;
+    const key = `${c.side || "add"}:${c.line ?? ""}`;
+    const list = commentsByAnchor.get(key) || [];
+    list.push(c);
+    commentsByAnchor.set(key, list);
+  }
+
+  const activeKey =
+    activeAnchor && (!file || activeAnchor.file === file)
+      ? `${activeAnchor.side || "add"}:${activeAnchor.line ?? ""}`
+      : null;
+
+  const renderSavedCommentRow = (c) => `
+    <tr class="gh-cmt-row">
+      <td colspan="4">
+        <div class="gh-cmt-card">
+          <div class="gh-cmt-card-head">
+            <span class="mono gh-cmt-loc">${esc(c.file)}${c.line ? `:${c.line}` : ""}${c.side === "del" ? " (旧)" : ""}</span>
+            <button type="button" class="btn-ghost btn-xs" data-diff-comment-delete="${esc(c.id)}" title="删除评论">删除</button>
+          </div>
+          <div class="gh-cmt-card-body">${esc(c.body)}</div>
+        </div>
+      </td>
+    </tr>
+  `;
+
+  const renderEditorRow = (anchor) => `
+    <tr class="gh-cmt-editor-row">
+      <td colspan="4">
+        <div class="gh-cmt-editor">
+          <div class="gh-cmt-editor-head">
+            <span class="mono gh-cmt-loc">${esc(anchor.file)}${anchor.line ? `:${anchor.line}` : ""}${anchor.side === "del" ? " (删除行)" : anchor.side === "add" ? " (新增行)" : ""}</span>
+            ${anchor.code ? `<span class="mono gh-cmt-snippet" title="${esc(anchor.code)}">${esc(anchor.code.slice(0, 72))}</span>` : ""}
+          </div>
+          <textarea id="diff-comment-input" class="gh-cmt-textarea" rows="2" placeholder="输入对这一行的评审或修改意见…（⌘↵ 加入待发）">${esc(draftText)}</textarea>
+          <div class="gh-cmt-editor-foot">
+            <button type="button" class="btn-ghost btn-xs" data-diff-comment-cancel="1">取消</button>
+            <div class="gh-cmt-editor-actions">
+              <button type="button" class="btn-outline btn-xs" data-diff-comment-add="1">加入待发</button>
+              <button type="button" class="btn-outline btn-xs" data-diff-comment-send="antigravity">发给 Antigravity</button>
+              <button type="button" class="btn-primary btn-xs" data-diff-comment-send="codex">${locked ? "Fork 发给 Codex" : "发给 Codex"}</button>
+            </div>
+          </div>
+        </div>
+      </td>
+    </tr>
+  `;
+
+  const trs = [];
+  // File-level comments (line === 0 or null) appear cleanly at top of file diff
+  const fileLevelComments = commentsByAnchor.get("file:0") || [];
+  for (const c of fileLevelComments) trs.push(renderSavedCommentRow(c));
+  if (activeKey === "file:0") trs.push(renderEditorRow(activeAnchor));
+
+  for (const r of rows) {
     if (r.type === "hunk") {
-      return `<tr class="gh-row gh-hunk"><td class="gh-num">…</td><td class="gh-num">…</td><td class="gh-sign"></td><td class="gh-code">${esc(r.text)}</td></tr>`;
+      trs.push(`<tr class="gh-row gh-hunk"><td class="gh-num">…</td><td class="gh-num">…</td><td class="gh-sign"></td><td class="gh-code">${esc(r.text)}</td></tr>`);
+      continue;
     }
     if (r.type === "meta") {
-      return `<tr class="gh-row gh-meta"><td class="gh-num"></td><td class="gh-num"></td><td class="gh-sign"></td><td class="gh-code">${esc(r.text)}</td></tr>`;
+      trs.push(`<tr class="gh-row gh-meta"><td class="gh-num"></td><td class="gh-num"></td><td class="gh-sign"></td><td class="gh-code">${esc(r.text)}</td></tr>`);
+      continue;
     }
     const cls =
       r.type === "add" ? "gh-add" : r.type === "del" ? "gh-del" : "gh-ctx";
+    const lineNum = r.type === "del" ? r.oldNum : r.newNum || r.oldNum;
+    const anchorKey = `${r.type}:${lineNum}`;
+    const hasComments = commentsByAnchor.has(anchorKey);
+    const isEditing = activeKey === anchorKey;
     const codeHtml = r.html !== null ? r.html : esc(r.text);
-    return `<tr class="gh-row ${cls}"><td class="gh-num">${r.oldNum}</td><td class="gh-num">${r.newNum}</td><td class="gh-sign">${r.sign}</td><td class="gh-code">${codeHtml || " "}</td></tr>`;
-  });
+    const snippet = String(r.text || "").trim().slice(0, 140);
+    const addBtn = file
+      ? `<button type="button" class="gh-add-cmt-btn" data-diff-comment-open="1" data-file="${esc(file)}" data-line="${esc(lineNum)}" data-side="${esc(r.type)}" data-code="${esc(snippet)}" title="对此行添加评论">+</button>`
+      : "";
+
+    trs.push(
+      `<tr class="gh-row ${cls}${hasComments ? " has-cmt" : ""}${isEditing ? " is-cmt-target" : ""}"><td class="gh-num">${addBtn}<span>${r.oldNum}</span></td><td class="gh-num">${r.newNum}</td><td class="gh-sign">${r.sign}</td><td class="gh-code">${codeHtml || " "}</td></tr>`,
+    );
+
+    const lineComments = commentsByAnchor.get(anchorKey) || [];
+    for (const c of lineComments) {
+      trs.push(renderSavedCommentRow(c));
+    }
+    if (isEditing) {
+      trs.push(renderEditorRow(activeAnchor));
+    }
+  }
 
   return `<table class="gh-diff-table"><tbody>${trs.join("")}</tbody></table>`;
+}
+
+/**
+ * Format one or more inline Diff review comments into a structured prompt
+ * targeted at either Codex (for direct code modification) or Antigravity (for review/decision).
+ */
+export function formatDiffCommentsPrompt(
+  comments = [],
+  { target = "codex", threadId = "", threadName = "", cwd = "" } = {},
+) {
+  const valid = (comments || []).filter((c) => c && String(c.body || "").trim());
+  if (valid.length === 0) return "";
+
+  const header =
+    target === "antigravity"
+      ? `以下是我在 Codex Live（会话 ${threadName || threadId || "当前会话"}${cwd ? `，目录 ${cwd}` : ""}）Diff 中标注的 ${valid.length} 条代码评审意见，请结合上下文帮我审查并决定下一步处理：`
+      : `请根据以下 ${valid.length} 条 Diff 行级评审意见逐条修改代码（修改后请验证通过）：`;
+
+  const lines = [header, ""];
+  valid.forEach((c, idx) => {
+    const loc = c.line ? `${c.file}:${c.line}` : c.file;
+    const sideLabel =
+      c.side === "add"
+        ? "新增行"
+        : c.side === "del"
+          ? "删除行"
+          : c.side === "file"
+            ? "整文件"
+            : "上下文行";
+    const codeHint = c.code ? ` \`${String(c.code).replaceAll("`", "'").slice(0, 100)}\`` : "";
+    lines.push(`${idx + 1}. \`${loc}\`（${sideLabel}${codeHint}）`);
+    lines.push(`   意见：${String(c.body).trim()}`);
+  });
+
+  return lines.join("\n");
 }
 
 /**

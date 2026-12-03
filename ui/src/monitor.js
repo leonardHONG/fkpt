@@ -1,6 +1,7 @@
 import {
   cleanCommandSummary,
   esc,
+  formatDiffCommentsPrompt,
   renderDiffStatBlocks,
   renderGitHubDiffTable,
   renderSafeMarkdown,
@@ -673,6 +674,8 @@ function buildStaticShell() {
     }
     state.draftModel = null;
     state.draftEffort = null;
+    state.activeDiffComment = null;
+    state.diffCommentDraft = "";
     state.lastTabRenderKey = "";
     tabBodyEl.scrollTop = 0;
     renderAll();
@@ -961,9 +964,251 @@ function buildStaticShell() {
     );
   });
 
+  const getThreadDiffComments = (tid) => {
+    if (!tid) return [];
+    return state.diffCommentsByThread.get(tid) || [];
+  };
+
+  const commitDraftDiffComment = () => {
+    const anchor = state.activeDiffComment;
+    if (!anchor) return null;
+    const body = String(state.diffCommentDraft || "").trim();
+    if (!body) {
+      setToast("请先输入评论内容", "err");
+      return null;
+    }
+    const list = [...getThreadDiffComments(anchor.threadId)];
+    const entry = {
+      id: `cmt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      file: anchor.file,
+      line: anchor.line,
+      side: anchor.side,
+      code: anchor.code,
+      body,
+    };
+    list.push(entry);
+    state.diffCommentsByThread.set(anchor.threadId, list);
+    state.activeDiffComment = null;
+    state.diffCommentDraft = "";
+    state.lastTabRenderKey = "";
+    renderAll();
+    return entry;
+  };
+
+  const submitDiffReview = async (destination, { includeActiveDraft = false } = {}) => {
+    const sel = state.snapshot?.selected;
+    const tid = sel?.threadId || state.selectedThreadId;
+    if (!tid) {
+      setToast("请先选择一个会话", "err");
+      return;
+    }
+    const queued = [...getThreadDiffComments(tid)];
+    if (includeActiveDraft && state.activeDiffComment) {
+      const draftBody = String(state.diffCommentDraft || "").trim();
+      if (draftBody) {
+        queued.push({
+          id: `cmt_draft_${Date.now()}`,
+          file: state.activeDiffComment.file,
+          line: state.activeDiffComment.line,
+          side: state.activeDiffComment.side,
+          code: state.activeDiffComment.code,
+          body: draftBody,
+        });
+      }
+    }
+    if (queued.length === 0) {
+      setToast("请先添加至少一条评论", "err");
+      return;
+    }
+
+    const prompt = formatDiffCommentsPrompt(queued, {
+      target: destination,
+      threadId: tid,
+      threadName: sel?.name || "",
+      cwd: sel?.cwd || "",
+    });
+
+    if (destination === "antigravity") {
+      if (canSendHostMessage()) {
+        try {
+          await host.sendMessage(prompt);
+          state.diffCommentsByThread.delete(tid);
+          state.activeDiffComment = null;
+          state.diffCommentDraft = "";
+          state.lastTabRenderKey = "";
+          renderAll();
+          setToast(`已将 ${queued.length} 条 Diff 评论发给 Antigravity`, "ok");
+        } catch (err) {
+          setToast(`发给 Antigravity 失败: ${err?.message || err}`, "err");
+        }
+        return;
+      }
+      if (canUpdateHostContext()) {
+        try {
+          await host.updateModelContext(prompt);
+          state.diffCommentsByThread.delete(tid);
+          state.activeDiffComment = null;
+          state.diffCommentDraft = "";
+          state.lastTabRenderKey = "";
+          renderAll();
+          setToast(`已将 ${queued.length} 条 Diff 评论挂载到 Antigravity 对话上下文`, "ok");
+        } catch (err) {
+          setToast(`挂载上下文失败: ${err?.message || err}`, "err");
+        }
+        return;
+      }
+      const copied = await copyTextToClipboard(prompt);
+      if (copied) {
+        state.diffCommentsByThread.delete(tid);
+        state.activeDiffComment = null;
+        state.diffCommentDraft = "";
+        state.lastTabRenderKey = "";
+        renderAll();
+        setToast(`已复制 ${queued.length} 条评论，可直接粘贴发给 Antigravity`, "ok");
+      } else {
+        setToast("当前视图不支持直接发送且复制失败", "err");
+      }
+      return;
+    }
+
+    // destination === "codex"
+    const target = getActionTarget(state);
+    if (!target.ready || target.threadId !== tid) {
+      setToast("当前会话切换中或暂不可操作", "err");
+      return;
+    }
+    const mentionFiles = [...new Set(queued.map((c) => c.file).filter(Boolean))];
+    if (sel?.writerLocked) {
+      state.diffCommentsByThread.delete(tid);
+      state.activeDiffComment = null;
+      state.diffCommentDraft = "";
+      await forkThread(tid, prompt);
+      return;
+    }
+    const eff = getEffectiveModelAndEffort(state.snapshot);
+    await runUiAction(
+      {
+        action: "steer",
+        threadId: tid,
+        turnId: target.turnId || undefined,
+        message: prompt,
+        mentions: mentionFiles.length ? mentionFiles : undefined,
+        model: eff.model || undefined,
+        effort: eff.effort || undefined,
+        strategy: "interrupt",
+      },
+      () => {
+        state.diffCommentsByThread.delete(tid);
+        state.activeDiffComment = null;
+        state.diffCommentDraft = "";
+        state.activeTab = "live";
+        state.lastTabRenderKey = "";
+        setToast(`已将 ${queued.length} 条 Diff 评论发给 Codex 修改`, "ok");
+      },
+    );
+  };
+
+  tabBodyEl.addEventListener("input", (ev) => {
+    if (ev.target?.id === "diff-comment-input") {
+      state.diffCommentDraft = ev.target.value;
+    }
+  });
+
+  tabBodyEl.addEventListener("keydown", (ev) => {
+    if (ev.target?.id !== "diff-comment-input") return;
+    if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+      ev.preventDefault();
+      commitDraftDiffComment();
+    } else if (ev.key === "Escape") {
+      ev.preventDefault();
+      state.activeDiffComment = null;
+      state.diffCommentDraft = "";
+      state.lastTabRenderKey = "";
+      renderAll();
+    }
+  });
+
   tabBodyEl.addEventListener("click", async (ev) => {
     if (ev.target.closest("button[data-action='interrupt']") || ev.target.closest("button[data-ui-cmd]")) {
       await handleActionClick(ev);
+      return;
+    }
+    const openCmtBtn = ev.target.closest("button[data-diff-comment-open]");
+    if (openCmtBtn) {
+      ev.stopPropagation();
+      const tid = state.snapshot?.selected?.threadId || state.selectedThreadId;
+      if (!tid) return;
+      const file = openCmtBtn.dataset.file || "";
+      const line = Number(openCmtBtn.dataset.line || 0);
+      const side = openCmtBtn.dataset.side || "add";
+      const code = openCmtBtn.dataset.code || "";
+      const expandKey = openCmtBtn.dataset.expandKey;
+      if (expandKey) state.collapseOverrides.set(expandKey, true);
+      state.activeDiffComment = { threadId: tid, file, line, side, code };
+      state.diffCommentDraft = "";
+      state.lastTabRenderKey = "";
+      renderAll();
+      const ta = document.getElementById("diff-comment-input");
+      if (ta) {
+        ta.focus();
+        ta.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      }
+      return;
+    }
+    if (ev.target.closest("button[data-diff-comment-cancel]")) {
+      ev.stopPropagation();
+      state.activeDiffComment = null;
+      state.diffCommentDraft = "";
+      state.lastTabRenderKey = "";
+      renderAll();
+      return;
+    }
+    if (ev.target.closest("button[data-diff-comment-add]")) {
+      ev.stopPropagation();
+      if (commitDraftDiffComment()) {
+        setToast("已加入待发评论列表", "ok");
+      }
+      return;
+    }
+    const sendSingleBtn = ev.target.closest("button[data-diff-comment-send]");
+    if (sendSingleBtn) {
+      ev.stopPropagation();
+      await submitDiffReview(sendSingleBtn.dataset.diffCommentSend, {
+        includeActiveDraft: true,
+      });
+      return;
+    }
+    const delCmtBtn = ev.target.closest("button[data-diff-comment-delete]");
+    if (delCmtBtn) {
+      ev.stopPropagation();
+      const tid = state.snapshot?.selected?.threadId || state.selectedThreadId;
+      const delId = delCmtBtn.dataset.diffCommentDelete;
+      if (tid && delId) {
+        const next = getThreadDiffComments(tid).filter((c) => c.id !== delId);
+        if (next.length > 0) state.diffCommentsByThread.set(tid, next);
+        else state.diffCommentsByThread.delete(tid);
+        state.lastTabRenderKey = "";
+        renderAll();
+      }
+      return;
+    }
+    if (ev.target.closest("button[data-diff-comments-clear]")) {
+      ev.stopPropagation();
+      const tid = state.snapshot?.selected?.threadId || state.selectedThreadId;
+      if (tid) state.diffCommentsByThread.delete(tid);
+      state.activeDiffComment = null;
+      state.diffCommentDraft = "";
+      state.lastTabRenderKey = "";
+      renderAll();
+      setToast("已清空待发评论", "");
+      return;
+    }
+    const submitBatchBtn = ev.target.closest("button[data-diff-comments-submit]");
+    if (submitBatchBtn) {
+      ev.stopPropagation();
+      await submitDiffReview(submitBatchBtn.dataset.diffCommentsSubmit, {
+        includeActiveDraft: true,
+      });
       return;
     }
     const wbFilterBtn = ev.target.closest("button[data-wb-filter]");
@@ -1711,8 +1956,13 @@ function renderSelectedThread(snap) {
 
   renderPendingZone(sel, pendingSlot, actionsReady, boundAttrs, disabledAttr);
 
+  const typingDiffComment =
+    document.activeElement?.id === "diff-comment-input" &&
+    tabBody.contains(document.activeElement) &&
+    state.activeDiffComment?.threadId === sel.threadId;
+
   const nextKey = computeTabRenderKey(sel, snap.harness);
-  if (nextKey === state.lastTabRenderKey) return;
+  if (nextKey === state.lastTabRenderKey || typingDiffComment) return;
   state.lastTabRenderKey = nextKey;
 
   const prevScrollTop = tabBody.scrollTop;
@@ -1912,6 +2162,12 @@ function computeTabRenderKey(sel, harness) {
     .filter(([k]) => !k.startsWith("cluster:"))
     .map(([k, v]) => `${k}=${v ? 1 : 0}`)
     .join(",");
+  const diffComments = state.diffCommentsByThread.get(sel.threadId) || [];
+  const diffCommentsSig = `${diffComments.map((c) => c.id).join(",")}|${
+    state.activeDiffComment?.threadId === sel.threadId
+      ? `${state.activeDiffComment.file}:${state.activeDiffComment.side}:${state.activeDiffComment.line}`
+      : ""
+  }`;
   return [
     state.activeTab,
     state.workbenchFilter,
@@ -1927,6 +2183,7 @@ function computeTabRenderKey(sel, harness) {
     sel.diffStats?.addedLines || 0,
     sel.diffStats?.removedLines || 0,
     (sel.diffStats?.files || []).join(","),
+    diffCommentsSig,
     (sel.streamingAgentMessage || "").length,
     (sel.streamingReasoning || "").length,
     convSig,
@@ -2355,11 +2612,27 @@ function renderWorkbenchTab(sel) {
   }
 
   const parts = [toolbar];
+  const threadComments = state.diffCommentsByThread.get(tid) || [];
+  const activeAnchor =
+    state.activeDiffComment?.threadId === tid ? state.activeDiffComment : null;
+
+  if (threadComments.length > 0) {
+    parts.push(`
+      <div class="review-batch-bar">
+        <span class="review-batch-left">${icon("chat", 13)}<span>已批注 ${threadComments.length} 条 Diff 评论</span></span>
+        <div class="review-batch-actions">
+          <button type="button" class="btn-ghost btn-xs" data-diff-comments-clear="1">清空</button>
+          <button type="button" class="btn-outline btn-xs" data-diff-comments-submit="antigravity">${icon("spark", 11)}<span>发给 Antigravity</span></button>
+          <button type="button" class="btn-primary btn-xs" data-diff-comments-submit="codex">${icon("send", 11)}<span>${sel.writerLocked ? "Fork 发给 Codex" : "发给 Codex 修改"}</span></button>
+        </div>
+      </div>
+    `);
+  }
 
   if (showDiff && fCount > 0) {
     if (filter === "all") {
       parts.push(
-        `<div class="eyebrow-row"><span>Diff</span><span class="mono"><span class="diff-plus">+${sel.diffStats?.addedLines || 0}</span> <span class="diff-minus">-${sel.diffStats?.removedLines || 0}</span></span></div>`,
+        `<div class="eyebrow-row"><span>Diff · 悬停行号点 + 可加行级评论</span><span class="mono"><span class="diff-plus">+${sel.diffStats?.addedLines || 0}</span> <span class="diff-minus">-${sel.diffStats?.removedLines || 0}</span></span></div>`,
       );
     }
     if (sections.length === 0) {
@@ -2378,15 +2651,29 @@ function renderWorkbenchTab(sel) {
         .map((sec, idx) => {
           const key = diffKeys[idx];
           const def = sections.length <= 2 || idx === 0;
-          const open = isSectionExpanded(state, key, def);
+          const fileComments = threadComments.filter((c) => c.file === sec.file);
+          const hasActiveHere = activeAnchor?.file === sec.file;
+          const open = isSectionExpanded(state, key, def || hasActiveHere || fileComments.length > 0);
           const abs = sec.file.startsWith("/") ? sec.file : cwd ? `${cwd.replace(/\/+$/, "")}/${sec.file}` : sec.file;
-          const tableHtml = open ? renderGitHubDiffTable(sec.lines) : "";
+          const tableHtml = open
+            ? renderGitHubDiffTable(sec.lines, {
+                file: sec.file,
+                comments: fileComments,
+                activeAnchor: hasActiveHere ? activeAnchor : null,
+                draftText: hasActiveHere ? state.diffCommentDraft : "",
+                locked: Boolean(sel.writerLocked),
+              })
+            : "";
           const statusTag =
             sec.status === "added"
               ? `<span class="tag tag-live">新增</span>`
               : sec.status === "deleted"
                 ? `<span class="tag tag-danger">删除</span>`
                 : "";
+          const cmtBadge =
+            fileComments.length > 0
+              ? `<span class="tag tag-run">${fileComments.length} 评论</span>`
+              : "";
           const ctxBtn = canUpdateHostContext()
             ? (() => {
                 const ctxId = registerHostContextPayload(
@@ -2405,6 +2692,7 @@ function renderWorkbenchTab(sel) {
                   <span class="acc-left">
                     <span class="chev">${icon("chevron", 11)}</span>
                     ${statusTag}
+                    ${cmtBadge}
                     <span class="diff-file-name" title="${esc(sec.file)}">${esc(sec.file)}</span>
                   </span>
                   <span class="acc-right mono">
@@ -2413,6 +2701,7 @@ function renderWorkbenchTab(sel) {
                     ${renderDiffStatBlocks(sec.added, sec.removed)}
                   </span>
                 </button>
+                <button type="button" class="btn-ghost btn-xs" data-diff-comment-open="1" data-file="${esc(sec.file)}" data-line="0" data-side="file" data-code="" data-expand-key="${esc(key)}" title="对该文件添加评论">评论</button>
                 ${ctxBtn}
                 <button type="button" class="btn-ghost btn-xs" data-open-file="${esc(abs)}">打开</button>
               </div>

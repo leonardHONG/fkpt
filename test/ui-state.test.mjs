@@ -5,6 +5,7 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   cleanCommandSummary,
+  formatDiffCommentsPrompt,
   renderDiffStatBlocks,
   renderGitHubDiffTable,
   renderSafeMarkdown,
@@ -371,6 +372,44 @@ describe("Codex Live UI selection & stale-snapshot guard (Priority 1)", () => {
     const bars = renderDiffStatBlocks(3, 2);
     assert.match(bars, /gh-blk add/);
     assert.match(bars, /gh-blk del/);
+
+    // Inline PR review comments + active editor rendering + structured prompt formatting
+    const comments = [
+      {
+        id: "cmt_1",
+        file: "src/auth.js",
+        line: 11,
+        side: "add",
+        code: "const token = newFn(safeVal);",
+        body: "请补充 safeVal 为空时的兜底处理",
+      },
+    ];
+    const htmlWithCmt = renderGitHubDiffTable(sections[0].lines, {
+      file: "src/auth.js",
+      comments,
+      activeAnchor: { file: "src/auth.js", line: 11, side: "del", code: "const token = oldFn();" },
+      draftText: "保留旧回退逻辑",
+    });
+    assert.match(htmlWithCmt, /gh-add-cmt-btn/);
+    assert.match(htmlWithCmt, /gh-cmt-card/);
+    assert.match(htmlWithCmt, /请补充 safeVal 为空时的兜底处理/);
+    assert.match(htmlWithCmt, /id="diff-comment-input"/);
+    assert.match(htmlWithCmt, /发给 Antigravity/);
+    assert.match(htmlWithCmt, /发给 Codex/);
+
+    const codexPrompt = formatDiffCommentsPrompt(comments, { target: "codex" });
+    assert.match(codexPrompt, /src\/auth\.js:11/);
+    assert.match(codexPrompt, /新增行/);
+    assert.match(codexPrompt, /请补充 safeVal 为空时的兜底处理/);
+
+    const agyPrompt = formatDiffCommentsPrompt(comments, {
+      target: "antigravity",
+      threadName: "Auth Fix",
+      cwd: "/repo",
+    });
+    assert.match(agyPrompt, /Codex Live/);
+    assert.match(agyPrompt, /Auth Fix/);
+    assert.match(agyPrompt, /src\/auth\.js:11/);
   });
 
   it("enforces strict ZERO emoji across all frontend UI source files", () => {
