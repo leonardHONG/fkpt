@@ -18,9 +18,10 @@ export function createMonitorUiState() {
     actionBusy: false,
     toast: { text: "", kind: "" },
     replyDrafts: new Map(),
-    diffCommentsByThread: new Map(), // threadId -> [{ id, file, line, side, code, body }]
-    activeDiffComment: null, // { threadId, file, line, side, code } | null
+    diffCommentsByThread: new Map(), // threadId -> [{ id, sectionIndex, file, startRowIdx, endRowIdx, rowCount, startLine, endLine, line, side, code, body }]
+    activeDiffComment: null, // { threadId, sectionIndex, file, startRowIdx, endRowIdx, rowCount, startLine, endLine, line, side, code } | null
     diffCommentDraft: "",
+    diffDragging: false,
     collapseOverrides: new Map(),
     lastPendingKey: "",
     lastTabRenderKey: "",
@@ -198,6 +199,7 @@ export function beginThreadSwitch(state, nextThreadId) {
   state.selectionEpoch += 1;
   state.selectedThreadId = nextThreadId;
   state.switching = true;
+  state.diffDragging = false;
   state.lastPendingKey = "";
   return true;
 }

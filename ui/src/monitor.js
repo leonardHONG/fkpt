@@ -969,6 +969,78 @@ function buildStaticShell() {
     return state.diffCommentsByThread.get(tid) || [];
   };
 
+  const focusDiffCommentInput = () => {
+    const ta = document.getElementById("diff-comment-input");
+    if (ta) {
+      ta.focus({ preventScroll: true });
+      ta.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  };
+
+  const buildRangeAnchorFromTable = (tableEl, sectionIndex, file, rawStartIdx, rawEndIdx) => {
+    const startRowIdx = Math.min(rawStartIdx, rawEndIdx);
+    const endRowIdx = Math.max(rawStartIdx, rawEndIdx);
+    const selectedRows = [];
+    if (tableEl) {
+      for (const tr of tableEl.querySelectorAll("tr[data-diff-row]")) {
+        const idx = Number(tr.dataset.diffRow);
+        if (idx >= startRowIdx && idx <= endRowIdx) {
+          selectedRows.push({
+            rowIdx: idx,
+            line: Number(tr.dataset.line || 0),
+            oldLine: Number(tr.dataset.oldLine || 0),
+            newLine: Number(tr.dataset.newLine || 0),
+            side: tr.dataset.side || "ctx",
+            sign: tr.dataset.sign || "",
+            code: tr.dataset.code || "",
+          });
+        }
+      }
+    }
+    selectedRows.sort((a, b) => a.rowIdx - b.rowIdx);
+    const rowCount = selectedRows.length || endRowIdx - startRowIdx + 1;
+    const allDel = selectedRows.length > 0 && selectedRows.every((r) => r.side === "del");
+    const newRows = selectedRows.filter((r) => r.newLine > 0);
+    let startLine = 0;
+    let endLine = 0;
+    let side = "ctx";
+    if (allDel) {
+      startLine = selectedRows[0].oldLine || selectedRows[0].line;
+      endLine = selectedRows[selectedRows.length - 1].oldLine || selectedRows[selectedRows.length - 1].line;
+      side = "del";
+    } else if (newRows.length > 0) {
+      startLine = newRows[0].newLine;
+      endLine = newRows[newRows.length - 1].newLine;
+      if (selectedRows.length === 1) {
+        side = selectedRows[0].side;
+      } else if (selectedRows.every((r) => r.side === "add")) {
+        side = "add";
+      } else {
+        side = "range";
+      }
+    } else if (selectedRows.length > 0) {
+      startLine = selectedRows[0].line;
+      endLine = selectedRows[selectedRows.length - 1].line;
+      side = selectedRows.length === 1 ? selectedRows[0].side : "range";
+    }
+    const code = selectedRows
+      .slice(0, 12)
+      .map((r) => (r.sign ? `${r.sign} ${r.code}` : r.code))
+      .join("\n");
+    return {
+      sectionIndex,
+      file,
+      startRowIdx,
+      endRowIdx,
+      rowCount,
+      startLine,
+      endLine,
+      line: endLine || startLine,
+      side,
+      code,
+    };
+  };
+
   const commitDraftDiffComment = () => {
     const anchor = state.activeDiffComment;
     if (!anchor) return null;
@@ -980,8 +1052,14 @@ function buildStaticShell() {
     const list = [...getThreadDiffComments(anchor.threadId)];
     const entry = {
       id: `cmt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      sectionIndex: anchor.sectionIndex,
       file: anchor.file,
-      line: anchor.line,
+      startRowIdx: anchor.startRowIdx,
+      endRowIdx: anchor.endRowIdx,
+      rowCount: anchor.rowCount,
+      startLine: anchor.startLine,
+      endLine: anchor.endLine,
+      line: anchor.endLine ?? anchor.line,
       side: anchor.side,
       code: anchor.code,
       body,
@@ -1008,8 +1086,14 @@ function buildStaticShell() {
       if (draftBody) {
         queued.push({
           id: `cmt_draft_${Date.now()}`,
+          sectionIndex: state.activeDiffComment.sectionIndex,
           file: state.activeDiffComment.file,
-          line: state.activeDiffComment.line,
+          startRowIdx: state.activeDiffComment.startRowIdx,
+          endRowIdx: state.activeDiffComment.endRowIdx,
+          rowCount: state.activeDiffComment.rowCount,
+          startLine: state.activeDiffComment.startLine,
+          endLine: state.activeDiffComment.endLine,
+          line: state.activeDiffComment.endLine ?? state.activeDiffComment.line,
           side: state.activeDiffComment.side,
           code: state.activeDiffComment.code,
           body: draftBody,
@@ -1128,6 +1212,106 @@ function buildStaticShell() {
     }
   });
 
+  let diffDrag = null;
+  const updateDiffDragHighlight = (drag) => {
+    if (!drag?.tableEl) return;
+    const lo = Math.min(drag.startRowIdx, drag.endRowIdx);
+    const hi = Math.max(drag.startRowIdx, drag.endRowIdx);
+    for (const tr of drag.tableEl.querySelectorAll("tr[data-diff-row]")) {
+      const idx = Number(tr.dataset.diffRow);
+      tr.classList.toggle("is-drag-selecting", idx >= lo && idx <= hi);
+    }
+  };
+
+  tabBodyEl.addEventListener("mousedown", (ev) => {
+    if (ev.button !== 0) return;
+    const gutter = ev.target.closest("td[data-diff-gutter='1']");
+    if (!gutter) return;
+    const tr = gutter.closest("tr[data-diff-row]");
+    const tableEl = tr?.closest("table");
+    const tid = state.snapshot?.selected?.threadId || state.selectedThreadId;
+    if (!tr || !tableEl || !tid) return;
+    ev.preventDefault();
+    const sec = Number(tr.dataset.diffSec ?? 0);
+    const rowIdx = Number(tr.dataset.diffRow ?? 0);
+    const file = tr.dataset.file || "";
+
+    const cur = state.activeDiffComment;
+    if (
+      ev.shiftKey &&
+      cur &&
+      cur.threadId === tid &&
+      Number(cur.sectionIndex) === sec &&
+      cur.startRowIdx != null &&
+      cur.startRowIdx >= 0
+    ) {
+      const anchor = buildRangeAnchorFromTable(tableEl, sec, file, cur.startRowIdx, rowIdx);
+      state.activeDiffComment = { threadId: tid, ...anchor };
+      state.lastTabRenderKey = "";
+      renderAll();
+      focusDiffCommentInput();
+      return;
+    }
+
+    diffDrag = { tid, sec, file, startRowIdx: rowIdx, endRowIdx: rowIdx, tableEl };
+    state.diffDragging = true;
+    updateDiffDragHighlight(diffDrag);
+  });
+
+  tabBodyEl.addEventListener("mouseover", (ev) => {
+    if (!diffDrag) return;
+    const tr = ev.target.closest("tr[data-diff-row]");
+    if (!tr || tr.closest("table") !== diffDrag.tableEl) return;
+    const rowIdx = Number(tr.dataset.diffRow ?? 0);
+    if (rowIdx !== diffDrag.endRowIdx) {
+      diffDrag.endRowIdx = rowIdx;
+      updateDiffDragHighlight(diffDrag);
+    }
+  });
+
+  document.addEventListener("mouseup", () => {
+    if (!diffDrag) return;
+    const drag = diffDrag;
+    diffDrag = null;
+    state.diffDragging = false;
+    const anchor = buildRangeAnchorFromTable(
+      drag.tableEl,
+      drag.sec,
+      drag.file,
+      drag.startRowIdx,
+      drag.endRowIdx,
+    );
+    const prev = state.activeDiffComment;
+    const sameRange =
+      prev &&
+      prev.threadId === drag.tid &&
+      Number(prev.sectionIndex) === anchor.sectionIndex &&
+      prev.startRowIdx === anchor.startRowIdx &&
+      prev.endRowIdx === anchor.endRowIdx;
+    if (
+      sameRange &&
+      anchor.startRowIdx === anchor.endRowIdx &&
+      !String(state.diffCommentDraft || "").trim()
+    ) {
+      state.activeDiffComment = null;
+      state.diffCommentDraft = "";
+      state.lastTabRenderKey = "";
+      renderAll();
+      return;
+    }
+    state.activeDiffComment = { threadId: drag.tid, ...anchor };
+    if (!sameRange) {
+      const sameSec =
+        prev &&
+        prev.threadId === drag.tid &&
+        Number(prev.sectionIndex) === anchor.sectionIndex;
+      if (!sameSec) state.diffCommentDraft = "";
+    }
+    state.lastTabRenderKey = "";
+    renderAll();
+    focusDiffCommentInput();
+  });
+
   tabBodyEl.addEventListener("click", async (ev) => {
     if (ev.target.closest("button[data-action='interrupt']") || ev.target.closest("button[data-ui-cmd]")) {
       await handleActionClick(ev);
@@ -1138,21 +1322,27 @@ function buildStaticShell() {
       ev.stopPropagation();
       const tid = state.snapshot?.selected?.threadId || state.selectedThreadId;
       if (!tid) return;
+      const sectionIndex = Number(openCmtBtn.dataset.sectionIndex ?? 0);
       const file = openCmtBtn.dataset.file || "";
-      const line = Number(openCmtBtn.dataset.line || 0);
-      const side = openCmtBtn.dataset.side || "add";
-      const code = openCmtBtn.dataset.code || "";
       const expandKey = openCmtBtn.dataset.expandKey;
       if (expandKey) state.collapseOverrides.set(expandKey, true);
-      state.activeDiffComment = { threadId: tid, file, line, side, code };
+      state.activeDiffComment = {
+        threadId: tid,
+        sectionIndex,
+        file,
+        startRowIdx: -1,
+        endRowIdx: -1,
+        rowCount: 0,
+        startLine: 0,
+        endLine: 0,
+        line: 0,
+        side: "file",
+        code: "",
+      };
       state.diffCommentDraft = "";
       state.lastTabRenderKey = "";
       renderAll();
-      const ta = document.getElementById("diff-comment-input");
-      if (ta) {
-        ta.focus();
-        ta.scrollIntoView({ block: "nearest", behavior: "smooth" });
-      }
+      focusDiffCommentInput();
       return;
     }
     if (ev.target.closest("button[data-diff-comment-cancel]")) {
@@ -1962,11 +2152,26 @@ function renderSelectedThread(snap) {
     state.activeDiffComment?.threadId === sel.threadId;
 
   const nextKey = computeTabRenderKey(sel, snap.harness);
-  if (nextKey === state.lastTabRenderKey || typingDiffComment) return;
+  if (
+    state.diffDragging ||
+    nextKey === state.lastTabRenderKey ||
+    (typingDiffComment && state.lastTabRenderKey !== "")
+  ) {
+    return;
+  }
   state.lastTabRenderKey = nextKey;
 
   const prevScrollTop = tabBody.scrollTop;
   const nearBottom = tabBody.scrollHeight - tabBody.scrollTop - tabBody.clientHeight < 64;
+  const prevDiffScrolls = new Map();
+  if (state.activeTab === "workbench") {
+    for (const dv of tabBody.querySelectorAll(".diff-view[data-diff-view-key]")) {
+      prevDiffScrolls.set(dv.dataset.diffViewKey, {
+        top: dv.scrollTop,
+        left: dv.scrollLeft,
+      });
+    }
+  }
 
   hostContextPayloads.clear();
   copyPayloads.clear();
@@ -1980,6 +2185,16 @@ function renderSelectedThread(snap) {
     inner = renderHarnessTab(sel, snap.harness);
   }
   tabBody.innerHTML = `<div class="canvas-col">${inner}</div>`;
+
+  if (prevDiffScrolls.size > 0 && state.activeTab === "workbench") {
+    for (const dv of tabBody.querySelectorAll(".diff-view[data-diff-view-key]")) {
+      const saved = prevDiffScrolls.get(dv.dataset.diffViewKey);
+      if (saved) {
+        dv.scrollTop = saved.top;
+        dv.scrollLeft = saved.left;
+      }
+    }
+  }
 
   if (nearBottom && running && state.activeTab === "live") {
     tabBody.scrollTop = tabBody.scrollHeight;
@@ -2165,7 +2380,7 @@ function computeTabRenderKey(sel, harness) {
   const diffComments = state.diffCommentsByThread.get(sel.threadId) || [];
   const diffCommentsSig = `${diffComments.map((c) => c.id).join(",")}|${
     state.activeDiffComment?.threadId === sel.threadId
-      ? `${state.activeDiffComment.file}:${state.activeDiffComment.side}:${state.activeDiffComment.line}`
+      ? `${state.activeDiffComment.sectionIndex ?? ""}:${state.activeDiffComment.file}:${state.activeDiffComment.side}:${state.activeDiffComment.startRowIdx ?? ""}-${state.activeDiffComment.endRowIdx ?? ""}:${state.activeDiffComment.startLine ?? ""}-${state.activeDiffComment.endLine ?? state.activeDiffComment.line ?? ""}`
       : ""
   }`;
   return [
@@ -2632,7 +2847,7 @@ function renderWorkbenchTab(sel) {
   if (showDiff && fCount > 0) {
     if (filter === "all") {
       parts.push(
-        `<div class="eyebrow-row"><span>Diff · 悬停行号点 + 可加行级评论</span><span class="mono"><span class="diff-plus">+${sel.diffStats?.addedLines || 0}</span> <span class="diff-minus">-${sel.diffStats?.removedLines || 0}</span></span></div>`,
+        `<div class="eyebrow-row"><span>Diff · 点击或拖拽行号可单行/多行评论</span><span class="mono"><span class="diff-plus">+${sel.diffStats?.addedLines || 0}</span> <span class="diff-minus">-${sel.diffStats?.removedLines || 0}</span></span></div>`,
       );
     }
     if (sections.length === 0) {
@@ -2651,13 +2866,21 @@ function renderWorkbenchTab(sel) {
         .map((sec, idx) => {
           const key = diffKeys[idx];
           const def = sections.length <= 2 || idx === 0;
-          const fileComments = threadComments.filter((c) => c.file === sec.file);
-          const hasActiveHere = activeAnchor?.file === sec.file;
+          const fileComments = threadComments.filter((c) =>
+            c.sectionIndex != null ? Number(c.sectionIndex) === idx : c.file === sec.file,
+          );
+          const hasActiveHere = Boolean(
+            activeAnchor &&
+              (activeAnchor.sectionIndex != null
+                ? Number(activeAnchor.sectionIndex) === idx
+                : activeAnchor.file === sec.file),
+          );
           const open = isSectionExpanded(state, key, def || hasActiveHere || fileComments.length > 0);
           const abs = sec.file.startsWith("/") ? sec.file : cwd ? `${cwd.replace(/\/+$/, "")}/${sec.file}` : sec.file;
           const tableHtml = open
             ? renderGitHubDiffTable(sec.lines, {
                 file: sec.file,
+                sectionIndex: idx,
                 comments: fileComments,
                 activeAnchor: hasActiveHere ? activeAnchor : null,
                 draftText: hasActiveHere ? state.diffCommentDraft : "",
@@ -2701,11 +2924,11 @@ function renderWorkbenchTab(sel) {
                     ${renderDiffStatBlocks(sec.added, sec.removed)}
                   </span>
                 </button>
-                <button type="button" class="btn-ghost btn-xs" data-diff-comment-open="1" data-file="${esc(sec.file)}" data-line="0" data-side="file" data-code="" data-expand-key="${esc(key)}" title="对该文件添加评论">评论</button>
+                <button type="button" class="btn-ghost btn-xs" data-diff-comment-open="1" data-section-index="${idx}" data-file="${esc(sec.file)}" data-expand-key="${esc(key)}" title="对该文件添加评论">评论</button>
                 ${ctxBtn}
                 <button type="button" class="btn-ghost btn-xs" data-open-file="${esc(abs)}">打开</button>
               </div>
-              ${open ? `<div class="diff-view">${tableHtml}</div>` : ""}
+              ${open ? `<div class="diff-view" data-diff-view-key="${esc(key)}">${tableHtml}</div>` : ""}
             </div>
           `;
         })

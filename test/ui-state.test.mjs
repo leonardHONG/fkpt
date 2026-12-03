@@ -5,6 +5,7 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   cleanCommandSummary,
+  formatCommentLineRange,
   formatDiffCommentsPrompt,
   renderDiffStatBlocks,
   renderGitHubDiffTable,
@@ -412,9 +413,155 @@ describe("Codex Live UI selection & stale-snapshot guard (Priority 1)", () => {
     assert.match(agyPrompt, /src\/auth\.js:11/);
   });
 
+  it("strips phantom trailing empty lines, isolates duplicate file sections, and renders multi-line diff comment ranges", () => {
+    assert.equal(formatCommentLineRange({ startLine: 10, endLine: 10 }), "L10");
+    assert.equal(formatCommentLineRange({ startLine: 14, endLine: 10 }), "L10-L14");
+    assert.equal(formatCommentLineRange({ line: 0 }), "");
+
+    const diffWithTrailingNl = [
+      "diff --git a/src/dup.js b/src/dup.js",
+      "--- /dev/null",
+      "+++ b/src/dup.js",
+      "@@ -0,0 +1,3 @@",
+      "+const a = 1;",
+      "+const b = 2;",
+      "+const c = 3;",
+      "",
+      "diff --git a/src/dup.js b/src/dup.js",
+      "--- a/src/dup.js",
+      "+++ b/src/dup.js",
+      "@@ -1,3 +1,3 @@",
+      " const a = 1;",
+      "-const b = 2;",
+      "+const b = 20;",
+      " const c = 3;",
+      "",
+    ].join("\n");
+
+    const sections = splitUnifiedDiffByFile(diffWithTrailingNl);
+    assert.equal(sections.length, 2);
+    assert.equal(sections[0].file, "src/dup.js");
+    assert.equal(sections[1].file, "src/dup.js");
+
+    // Trailing empty line must NOT become a 4th phantom clickable row in section 0
+    const sec0Html = renderGitHubDiffTable(sections[0].lines, {
+      file: "src/dup.js",
+      sectionIndex: 0,
+      comments: [
+        {
+          id: "c_sec1",
+          sectionIndex: 1,
+          file: "src/dup.js",
+          startRowIdx: 1,
+          endRowIdx: 2,
+          rowCount: 2,
+          startLine: 2,
+          endLine: 2,
+          line: 2,
+          side: "range",
+          code: "- const b = 2;\n+ const b = 20;",
+          body: "只应出现在第 2 个 section",
+        },
+      ],
+      activeAnchor: {
+        sectionIndex: 1,
+        file: "src/dup.js",
+        startRowIdx: 0,
+        endRowIdx: 2,
+        rowCount: 3,
+        startLine: 1,
+        endLine: 2,
+        line: 2,
+        side: "range",
+        code: "const a = 1;\n- const b = 2;\n+ const b = 20;",
+      },
+      draftText: "草稿不该串到第 1 个 section",
+    });
+    const sec0Rows = sec0Html.match(/data-diff-row="\d+"/g) || [];
+    assert.equal(sec0Rows.length, 3, "Must strip trailing empty line artifact");
+    assert.ok(!sec0Html.includes("gh-cmt-card"), "Section 1 comment must not leak into Section 0");
+    assert.ok(!sec0Html.includes("diff-comment-input"), "Section 1 editor must not leak into Section 0");
+
+    // Section 1 gets multi-row range highlight (3 rows) and renders editor once with range label
+    const sec1Html = renderGitHubDiffTable(sections[1].lines, {
+      file: "src/dup.js",
+      sectionIndex: 1,
+      comments: [
+        {
+          id: "c_sec1",
+          sectionIndex: 1,
+          file: "src/dup.js",
+          startRowIdx: 1,
+          endRowIdx: 2,
+          rowCount: 2,
+          startLine: 2,
+          endLine: 2,
+          line: 2,
+          side: "range",
+          code: "- const b = 2;\n+ const b = 20;",
+          body: "只应出现在第 2 个 section",
+        },
+      ],
+      activeAnchor: {
+        sectionIndex: 1,
+        file: "src/dup.js",
+        startRowIdx: 0,
+        endRowIdx: 2,
+        rowCount: 3,
+        startLine: 1,
+        endLine: 2,
+        line: 2,
+        side: "range",
+        code: "const a = 1;\n- const b = 2;\n+ const b = 20;",
+      },
+      draftText: "请把 20 抽成常量",
+    });
+    const highlighted = sec1Html.match(/is-cmt-target/g) || [];
+    assert.equal(highlighted.length, 3, "All 3 rows in selected range must be highlighted");
+    const editors = sec1Html.match(/id="diff-comment-input"/g) || [];
+    assert.equal(editors.length, 1, "Editor must render exactly once below range end");
+    assert.match(sec1Html, /L1-L2 \(已选 3 行\)/);
+    assert.match(sec1Html, /L2 \(2 行\)/);
+
+    const multiPrompt = formatDiffCommentsPrompt(
+      [
+        {
+          file: "src/dup.js",
+          startLine: 1,
+          endLine: 3,
+          rowCount: 3,
+          side: "range",
+          code: "const a = 1;\n- const b = 2;\n+ const b = 20;",
+          body: "把常量提取到文件顶部",
+        },
+        {
+          file: "src/dup.js",
+          startLine: 2,
+          endLine: 2,
+          rowCount: 2,
+          side: "range",
+          code: "- const b = 2;\n+ const b = 20;",
+          body: "检查边界值",
+        },
+      ],
+      { target: "codex" },
+    );
+    assert.match(multiPrompt, /src\/dup\.js:1-3/);
+    assert.match(multiPrompt, /共 3 行/);
+    assert.match(multiPrompt, /src\/dup\.js:2`（共 2 行）/);
+    assert.match(multiPrompt, /```\n- const b = 2;\n\+ const b = 20;\n```/);
+  });
+
   it("enforces strict ZERO emoji across all frontend UI source files", () => {
     const uiDir = path.resolve(__dirname, "..", "ui", "src");
-    const files = ["monitor.js", "icons.mjs", "monitor.css", "host-bridge.mjs", "snapshot-state.mjs"];
+    const files = [
+      "monitor.js",
+      "formatters.mjs",
+      "icons.mjs",
+      "monitor.css",
+      "host-bridge.mjs",
+      "snapshot-state.mjs",
+    ];
     const emojiRe = /\p{Extended_Pictographic}/gu;
     for (const file of files) {
       const content = fs.readFileSync(path.join(uiDir, file), "utf8");
