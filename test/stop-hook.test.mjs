@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import {
+  buildSessionStartHookOutput,
+  CODEX_LIVE_SIDECAR_LINK,
+} from "../scripts/session-start-hook.mjs";
 import { evaluateStopHookInput } from "../scripts/stop-hook.mjs";
 
 describe("Antigravity Stop Hook (scripts/stop-hook.mjs)", () => {
@@ -92,5 +96,21 @@ describe("Antigravity Stop Hook (scripts/stop-hook.mjs)", () => {
     assert.match(res.reason, /thr_pending_2/);
     assert.match(res.reason, /thr_active_1/);
     assert.match(res.reason, /thr_learn_3/);
+  });
+});
+
+describe("Antigravity SessionStart Hook (scripts/session-start-hook.mjs)", () => {
+  it("injects a zero-token user_markdown sidecar pill pointing to codex-supervisor/live", () => {
+    const out = buildSessionStartHookOutput();
+    assert.equal(Array.isArray(out.injectSteps), true);
+    assert.equal(out.injectSteps.length, 1);
+    const step = out.injectSteps[0].systemMessage;
+    assert.equal(step.systemMessage, "");
+    assert.equal(step.metadata.user_markdown, CODEX_LIVE_SIDECAR_LINK);
+    assert.equal(
+      step.metadata.user_markdown,
+      "[Codex Live](sidecar://codex-supervisor/live/)",
+    );
+    assert.equal(/\p{Extended_Pictographic}/u.test(step.metadata.user_markdown), false);
   });
 });

@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { McpStdioServer } from "./mcp-protocol.mjs";
 import { SupervisorService } from "./supervisor-service.mjs";
+import { UiBridgeServer } from "./ui-bridge.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -1070,6 +1071,11 @@ export async function dispatchToolCall(service, name, args) {
 
 export function startMcpServer() {
   const service = new SupervisorService();
+  const uiBridge =
+    process.env.CODEX_SUPERVISOR_DISABLE_UI_BRIDGE === "1"
+      ? null
+      : new UiBridgeServer(service);
+
   const server = new McpStdioServer({
     serverInfo: {
       name: "codex-supervisor",
@@ -1081,7 +1087,14 @@ export function startMcpServer() {
     onReadResource: (uri) => readMonitorResource(uri),
   });
 
+  if (uiBridge) {
+    uiBridge.start().catch(() => {
+      // Non-fatal: MCP stdio server continues working even if loopback port binding fails
+    });
+  }
+
   const cleanup = () => {
+    uiBridge?.close().catch(() => {});
     service.shutdown();
   };
 
@@ -1098,7 +1111,7 @@ export function startMcpServer() {
   });
 
   server.start();
-  return { server, service };
+  return { server, service, uiBridge };
 }
 
 // Run when invoked directly as CLI entry point (handles relative paths and symlinks)

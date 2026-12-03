@@ -2606,6 +2606,8 @@ export class SupervisorService {
         name: raw.name || null,
         preview: raw.preview ? String(raw.preview).slice(0, 140) : null,
         cwd: raw.cwd || null,
+        repoRoot: null,
+        worktreeBranch: null,
         model: raw.model || null,
         originator,
         forkedFromId: raw.forkedFromId || null,
@@ -2630,6 +2632,8 @@ export class SupervisorService {
           name: null,
           preview: null,
           cwd: null,
+          repoRoot: null,
+          worktreeBranch: null,
           model: null,
           originator: null,
           forkedFromId: null,
@@ -2656,6 +2660,11 @@ export class SupervisorService {
         name: m.name || existing.name || null,
         preview: existing.preview || null,
         cwd: m.cwd || existing.cwd || null,
+        repoRoot: m.worktreeInfo?.repoRoot || existing.repoRoot || null,
+        worktreeBranch:
+          m.worktreeInfo && !m.worktreeInfo.cleanedUp
+            ? m.worktreeInfo.branch || null
+            : null,
         model: m.model || existing.model || null,
         originator: m.originator || existing.originator || "codex-supervisor",
         forkedFromId: m.forkedFromId || existing.forkedFromId || null,

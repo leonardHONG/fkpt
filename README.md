@@ -80,14 +80,13 @@ Every time Codex hits a loop, violates scope, gets an approval declined, or need
 
 ## Embedded Antigravity Panel ("Codex Live")
 
-Built as a native Antigravity **MCP App** (`ui://codex-supervisor/monitor.html`) using `@modelcontextprotocol/ext-apps`:
-- Open from the side pane **`+` menu → Codex Live**, from the **left sidebar → Codex Live**, or automatically when the agent calls `codex_open_monitor`.
-- Click **`+ 新建会话`** in the top-left bar to launch a supervised Codex session on the shared daemon (with optional **🌿 Git Worktree isolation** and **🗜 Auto-Compact at ≥85%**).
-- Automatically detects threads originated or writer-locked by **Codex Desktop** (`already has an active writer`) and offers 1-click **`⑂ Fork 接管` / `⑂ Fork 并发送`** via native `thread/fork`.
-- **Bidirectional Antigravity Linkage**: attach diffs, command outputs, Watchdog alerts, or blind-review reports straight to your next chat message (`app.updateModelContext`), or hand off complex approvals/reviews to Antigravity in one click (`app.sendMessage`, automatically gated on `hostCapabilities`).
-- **Incremental & Copy-Safe Rendering**: uses `lastDiffHash` diff deduplication, a 2s actively-invalidated daemon thread cache, and selection-aware DOM updates so you can smoothly copy live terminal logs without poll flicker.
-- Includes one-click **`🔍 独立盲审`** (with structured findings & **`↩ 打回原线程修复`**), **`⏪ 回滚本轮`** (atomic code + conversation rollback), **`🗜 压缩`**, **`本会话放行` (`acceptForSession`)**, **`@文件 / 🖼 截图`** composer attachments, Worktree merge/cleanup controls, and a Harness 2.0 ROI bar with **`📄 同步到 AGENTS.md`**.
-- Bundles a conversation-isolated Antigravity **Stop Hook** ([hooks.json](hooks.json) + [scripts/stop-hook.mjs](scripts/stop-hook.mjs)) that gently reminds the owning conversation if a supervised thread is still running, awaiting approval, or ready for lesson distillation — without nagging unrelated windows.
+Runs from a single bundled zero-emoji UI (`ui/dist/monitor.html`, monochrome stroke SVG icons, Linear/Raycast-inspired visual hierarchy) in **both** Antigravity host modes:
+- **Zero-Token One-Click Conversation Pill (SessionStart Hook)**: [hooks.json](hooks.json) + [scripts/session-start-hook.mjs](scripts/session-start-hook.mjs) injects `[Codex Live](sidecar://codex-supervisor/live/)` via `metadata.user_markdown` (`systemMessage: ""`, 0 model tokens) at the top of every new Antigravity conversation.
+- **Native Auxiliary Sidecar** ([sidecars/live/sidecar.json](sidecars/live/sidecar.json) + [sidecars/live/main.mjs](sidecars/live/main.mjs)): opens directly in Antigravity's right side pane and shares live in-memory supervisor state with the running MCP server over an authenticated loopback bridge ([server/ui-bridge.mjs](server/ui-bridge.mjs)), falling back cleanly to the shared `codex app-server` daemon when the MCP server hasn't started yet.
+- **MCP App** (`ui://codex-supervisor/monitor.html`): also opens via `/codex-live`, side pane **`+` → Codex Live**, or `codex_open_monitor`.
+- **Project-Based Session Clustering**: collapsible project folders (wide sidebar) and `<optgroup>` project clusters (narrow side pane) with instant search, 4-way status filter (`全部` / `运行` / `监工` / `Desktop`), automatic `.codex-supervisor/worktrees/*` parent-repo rollup, and indented fork child hierarchy.
+- **Decluttered Action Bar**: shows 1–2 primary actions in the header (`硬打断`, `Fork 接管`, `接管实时流`) plus a sleek `···` popover menu housing secondary actions (`独立盲审`, `原子回滚本轮`, `干净换人接力`, `原地压缩上下文`, `交由架构师接管`, `解除监工`).
+- **Full v0.3 Execution Controls**: `+ 新建会话` drawer (Git Worktree isolation, synchronous `submit_plan` Phase Gate, `verifyCommands` Completion Gate, Typed Delivery Contract, Auto-Compact at ≥85%), Desktop writer-lock detection + 1-click Fork, `@文件 / 截图` composer attachments, incremental `lastDiffHash` + copy-safe DOM updates, and conversation-isolated **Stop Hook** ([scripts/stop-hook.mjs](scripts/stop-hook.mjs)).
 
 Rebuild the single-file UI bundle after editing `ui/src/*`:
 

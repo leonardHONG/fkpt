@@ -7,5 +7,14 @@
         "timeout": 5
       }
     ]
+  },
+  "codex-live-shortcut": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./scripts/session-start-hook.mjs",
+        "timeout": 3
+      }
+    ]
   }
 }

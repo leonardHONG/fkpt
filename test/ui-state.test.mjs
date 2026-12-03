@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   cleanCommandSummary,
   renderSafeMarkdown,
@@ -8,12 +11,16 @@ import {
 import {
   acceptSnapshot,
   beginThreadSwitch,
+  clusterThreadsByProject,
   commitThreadRedirect,
   createMonitorUiState,
   getActionTarget,
   isSectionExpanded,
+  normalizeProjectGroupKey,
   toggleSectionExpanded,
 } from "../ui/src/snapshot-state.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 function makeSnapshot(threadId, turnId, threads) {
   return {
@@ -210,5 +217,95 @@ describe("Codex Live UI selection & stale-snapshot guard (Priority 1)", () => {
       { epoch: state.selectionEpoch },
     );
     assert.match(state.snapshot.selected.diff, /\+hello/);
+  });
+
+  it("clusters threads by project, rolls up worktrees, nests same-project forks, disambiguates duplicate folder names, and filters cleanly", () => {
+    assert.equal(
+      normalizeProjectGroupKey("/work/alpha/.codex-supervisor/worktrees/feat-auth"),
+      "/work/alpha",
+    );
+    assert.equal(normalizeProjectGroupKey(""), "__other__");
+
+    const threads = [
+      {
+        id: "t_root",
+        name: "Alpha Main",
+        cwd: "/team-a/app",
+        status: "idle",
+        supervised: true,
+        updatedAt: 100,
+      },
+      {
+        id: "t_wt",
+        name: "Alpha Worktree",
+        cwd: "/team-a/app/.codex-supervisor/worktrees/fix-1",
+        status: "inProgress",
+        supervised: true,
+        updatedAt: 200,
+      },
+      {
+        id: "t_fork",
+        name: "Alpha Fork",
+        cwd: "/team-a/app",
+        forkedFromId: "t_root",
+        status: "completed",
+        supervised: true,
+        updatedAt: 150,
+      },
+      {
+        id: "t_other",
+        name: "Team B App",
+        cwd: "/team-b/app",
+        status: "idle",
+        desktopOwned: true,
+        updatedAt: 300,
+      },
+    ];
+
+    const groups = clusterThreadsByProject(threads);
+    assert.equal(groups.length, 2);
+    // Group with running thread sorts first
+    assert.equal(groups[0].key, "/team-a/app");
+    // Duplicate basename "app" disambiguated with parent folder
+    assert.equal(groups[0].label, "team-a/app");
+    assert.equal(groups[1].label, "team-b/app");
+    // Worktree rolled into /team-a/app and fork child positioned directly beneath parent
+    assert.deepEqual(
+      groups[0].threads.map((t) => [t.id, t._isForkChild]),
+      [
+        ["t_root", false],
+        ["t_fork", true],
+        ["t_wt", false],
+      ],
+    );
+
+    // Filter tests
+    assert.equal(
+      clusterThreadsByProject(threads, { filter: "running" })[0].threads.length,
+      1,
+    );
+    assert.equal(
+      clusterThreadsByProject(threads, { filter: "desktop" })[0].key,
+      "/team-b/app",
+    );
+    assert.equal(
+      clusterThreadsByProject(threads, { query: "worktree" })[0].threads[0].id,
+      "t_wt",
+    );
+  });
+
+  it("enforces strict ZERO emoji across all frontend UI source files", () => {
+    const uiDir = path.resolve(__dirname, "..", "ui", "src");
+    const files = ["monitor.js", "icons.mjs", "monitor.css", "host-bridge.mjs", "snapshot-state.mjs"];
+    const emojiRe = /\p{Extended_Pictographic}/gu;
+    for (const file of files) {
+      const content = fs.readFileSync(path.join(uiDir, file), "utf8");
+      const matches = content.match(emojiRe) || [];
+      assert.deepEqual(
+        matches,
+        [],
+        `Frontend file ui/src/${file} must contain ZERO emoji, found: ${matches.join(", ")}`,
+      );
+    }
   });
 });

@@ -24,9 +24,146 @@ export function createMonitorUiState() {
     cachedDiffThreadId: null,
     cachedDiffHash: "",
     cachedDiffText: "",
+    sidebarFilter: "all", // all | running | supervised | desktop
+    sidebarQuery: "",
+    moreMenuOpen: false,
     hostCapabilities: {},
     pollTimer: null,
   };
+}
+
+/**
+ * Normalize a thread cwd into its project root key so Git Worktree threads
+ * (`<repo>/.codex-supervisor/worktrees/<slug>`) cluster directly under `<repo>`.
+ */
+export function normalizeProjectGroupKey(cwd) {
+  if (!cwd) return "__other__";
+  let norm = String(cwd).replaceAll("\\", "/").replace(/\/+$/, "");
+  const wtIdx = norm.indexOf("/.codex-supervisor/worktrees/");
+  if (wtIdx > 0) {
+    norm = norm.slice(0, wtIdx);
+  }
+  return norm || "__other__";
+}
+
+function projectDisplayLabel(groupKey, allKeys) {
+  if (!groupKey || groupKey === "__other__") return "未归类会话";
+  const parts = groupKey.split("/").filter(Boolean);
+  const base = parts[parts.length - 1] || groupKey;
+  const collides = allKeys.some(
+    (k) =>
+      k !== groupKey &&
+      k !== "__other__" &&
+      k.split("/").filter(Boolean).pop() === base,
+  );
+  if (collides && parts.length >= 2) {
+    return parts.slice(-2).join("/");
+  }
+  return base;
+}
+
+/**
+ * Filter & cluster threads by normalized project workspace.
+ * Worktrees roll up into their parent repository, and forked threads link under
+ * their parent when in the same project cluster.
+ */
+export function clusterThreadsByProject(
+  threads = [],
+  { filter = "all", query = "" } = {},
+) {
+  const q = String(query || "").trim().toLowerCase();
+  const isRunning = (s) => s === "inProgress" || s === "active";
+
+  const filtered = (threads || []).filter((t) => {
+    if (!t?.id) return false;
+    if (filter === "running" && !isRunning(t.status) && !(t.pendingCount > 0)) {
+      return false;
+    }
+    if (filter === "supervised" && !t.supervised) {
+      return false;
+    }
+    if (filter === "desktop" && !t.desktopOwned && !t.writerLocked) {
+      return false;
+    }
+    if (q) {
+      const hay = `${t.name || ""} ${t.preview || ""} ${t.cwd || ""} ${t.id}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  const groupsMap = new Map();
+  for (const t of filtered) {
+    const key = normalizeProjectGroupKey(t.repoRoot || t.cwd);
+    let grp = groupsMap.get(key);
+    if (!grp) {
+      grp = {
+        key,
+        fullPath: key === "__other__" ? "" : key,
+        runningCount: 0,
+        pendingCount: 0,
+        supervisedCount: 0,
+        latestUpdatedAt: 0,
+        threads: [],
+      };
+      groupsMap.set(key, grp);
+    }
+    if (isRunning(t.status)) grp.runningCount += 1;
+    grp.pendingCount += t.pendingCount || 0;
+    if (t.supervised) grp.supervisedCount += 1;
+    grp.latestUpdatedAt = Math.max(grp.latestUpdatedAt, t.updatedAt || 0);
+    grp.threads.push(t);
+  }
+
+  const allKeys = [...groupsMap.keys()];
+  const groups = [...groupsMap.values()].map((grp) => {
+    // Reorder within group so fork children appear neatly beneath their parent if present
+    const idSet = new Set(grp.threads.map((t) => t.id));
+    const childrenByParent = new Map();
+    const roots = [];
+    for (const t of grp.threads) {
+      if (t.forkedFromId && idSet.has(t.forkedFromId) && t.forkedFromId !== t.id) {
+        const list = childrenByParent.get(t.forkedFromId) || [];
+        list.push(t);
+        childrenByParent.set(t.forkedFromId, list);
+      } else {
+        roots.push(t);
+      }
+    }
+    const ordered = [];
+    const visited = new Set();
+    const visit = (t, isForkChild) => {
+      if (visited.has(t.id)) return;
+      visited.add(t.id);
+      ordered.push({ ...t, _isForkChild: isForkChild });
+      for (const child of childrenByParent.get(t.id) || []) {
+        visit(child, true);
+      }
+    };
+    for (const r of roots) visit(r, false);
+    for (const t of grp.threads) visit(t, false);
+
+    return {
+      ...grp,
+      label: projectDisplayLabel(grp.key, allKeys),
+      threads: ordered,
+    };
+  });
+
+  groups.sort((a, b) => {
+    if ((b.pendingCount > 0) !== (a.pendingCount > 0)) {
+      return b.pendingCount - a.pendingCount;
+    }
+    if ((b.runningCount > 0) !== (a.runningCount > 0)) {
+      return b.runningCount - a.runningCount;
+    }
+    if ((b.supervisedCount > 0) !== (a.supervisedCount > 0)) {
+      return b.supervisedCount - a.supervisedCount;
+    }
+    return b.latestUpdatedAt - a.latestUpdatedAt;
+  });
+
+  return groups;
 }
 
 export function isSectionExpanded(state, key, defaultOpen = false) {
