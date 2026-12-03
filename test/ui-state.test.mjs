@@ -5,6 +5,8 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   cleanCommandSummary,
+  renderDiffStatBlocks,
+  renderGitHubDiffTable,
   renderSafeMarkdown,
   splitUnifiedDiffByFile,
 } from "../ui/src/formatters.mjs";
@@ -331,6 +333,44 @@ describe("Codex Live UI selection & stale-snapshot guard (Priority 1)", () => {
       clusterThreadsByProject(threads, { query: "worktree" })[0].threads[0].id,
       "t_wt",
     );
+  });
+
+  it("renders GitHub-style red/green diff tables with line numbers, word marks, stat blocks, and XSS escaping", () => {
+    const diff = [
+      "diff --git a/src/auth.js b/src/auth.js",
+      "--- a/src/auth.js",
+      "+++ b/src/auth.js",
+      "@@ -10,3 +10,3 @@",
+      " const ok = true;",
+      "-const token = oldFn(<script>x</script>);",
+      "+const token = newFn(safeVal);",
+      " return token;",
+      "diff --git a/src/new.js b/src/new.js",
+      "--- /dev/null",
+      "+++ b/src/new.js",
+      "@@ -0,0 +1,2 @@",
+      "+export const a = 1;",
+      "+export const b = 2;",
+    ].join("\n");
+    const sections = splitUnifiedDiffByFile(diff);
+    assert.equal(sections.length, 2);
+    assert.equal(sections[0].status, "modified");
+    assert.equal(sections[1].status, "added");
+    assert.equal(sections[1].added, 2);
+
+    const html = renderGitHubDiffTable(sections[0].lines);
+    assert.match(html, /class="gh-diff-table"/);
+    assert.match(html, /class="gh-row gh-hunk"/);
+    assert.match(html, /class="gh-row gh-del"/);
+    assert.match(html, /class="gh-row gh-add"/);
+    assert.match(html, /class="gh-mark-del"/);
+    assert.match(html, /class="gh-mark-add"/);
+    assert.ok(!html.includes("<script>"), "Must escape raw HTML inside diff lines");
+    assert.match(html, />11</, "Must compute line numbers from @@ hunk header");
+
+    const bars = renderDiffStatBlocks(3, 2);
+    assert.match(bars, /gh-blk add/);
+    assert.match(bars, /gh-blk del/);
   });
 
   it("enforces strict ZERO emoji across all frontend UI source files", () => {

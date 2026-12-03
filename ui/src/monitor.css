@@ -1290,19 +1290,139 @@ button:disabled {
 
 .diff-view {
   font-family: var(--font-mono);
-  font-size: 11px;
-  line-height: 1.5;
+  font-size: 11.5px;
+  line-height: 1.52;
   background: var(--bg-1);
   border-top: 1px solid var(--line-2);
-  padding: 6px 0;
   overflow-x: auto;
-  max-height: 380px;
+  max-height: 440px;
   overflow-y: auto;
 }
-.diff-line { padding: 0 12px; white-space: pre; border-left: 2px solid transparent; }
-.diff-add { background: rgba(34, 197, 94, 0.09); color: var(--success); border-left-color: var(--success); }
-.diff-del { background: rgba(239, 68, 68, 0.08); color: var(--danger); border-left-color: var(--danger); }
-.diff-hunk { background: var(--accent-soft); color: var(--accent); border-left-color: var(--accent); }
+
+/* GitHub-style unified diff table (red deletions / green additions + line gutters + inline word marks) */
+.gh-diff-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: auto;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.gh-row td {
+  padding: 0;
+  vertical-align: top;
+}
+
+.gh-num {
+  width: 1%;
+  min-width: 34px;
+  padding: 0 7px !important;
+  text-align: right;
+  user-select: none;
+  color: var(--fg-3);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  border-right: 1px solid var(--line-2);
+  white-space: nowrap;
+}
+
+.gh-sign {
+  width: 18px;
+  min-width: 18px;
+  text-align: center;
+  user-select: none;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.gh-code {
+  padding: 0 12px 0 4px !important;
+  white-space: pre;
+  color: var(--fg-1);
+  width: 99%;
+}
+
+.gh-row.gh-add {
+  background: rgba(46, 160, 67, 0.16);
+}
+.gh-row.gh-add .gh-num {
+  background: rgba(46, 160, 67, 0.24);
+  color: var(--success);
+  border-right-color: rgba(46, 160, 67, 0.28);
+}
+.gh-row.gh-add .gh-sign {
+  color: var(--success);
+}
+.gh-mark-add {
+  background: rgba(46, 160, 67, 0.38);
+  color: inherit;
+  border-radius: 3px;
+  padding: 0 1px;
+}
+
+.gh-row.gh-del {
+  background: rgba(248, 81, 73, 0.16);
+}
+.gh-row.gh-del .gh-num {
+  background: rgba(248, 81, 73, 0.24);
+  color: var(--danger);
+  border-right-color: rgba(248, 81, 73, 0.28);
+}
+.gh-row.gh-del .gh-sign {
+  color: var(--danger);
+}
+.gh-mark-del {
+  background: rgba(248, 81, 73, 0.38);
+  color: inherit;
+  border-radius: 3px;
+  padding: 0 1px;
+}
+
+.gh-row.gh-hunk {
+  background: rgba(56, 139, 253, 0.12);
+}
+.gh-row.gh-hunk .gh-num {
+  background: rgba(56, 139, 253, 0.18);
+  color: var(--accent);
+}
+.gh-row.gh-hunk .gh-code {
+  color: var(--accent);
+  font-size: 11px;
+  padding-top: 2px !important;
+  padding-bottom: 2px !important;
+}
+
+.gh-row.gh-meta .gh-code {
+  color: var(--fg-3);
+  font-style: italic;
+}
+
+.gh-stat-bars {
+  display: inline-flex;
+  align-items: center;
+  gap: 1.5px;
+  margin-left: 4px;
+}
+.gh-blk {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 1.5px;
+}
+.gh-blk.add { background: #2da44e; }
+.gh-blk.del { background: #cf222e; }
+.gh-blk.neu { background: color-mix(in srgb, var(--fg-3) 26%, transparent); }
+
+.switching-state {
+  padding: 44px 20px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  color: var(--fg-2);
+  font-size: 12.5px;
+}
 
 .cmd-detail {
   padding: 8px 12px 10px;

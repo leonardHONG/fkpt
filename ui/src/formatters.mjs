@@ -45,13 +45,19 @@ export function splitUnifiedDiffByFile(diffText) {
   let current = null;
 
   const ensureCurrent = (file) => {
-    current = { file: file || "changes.diff", added: 0, removed: 0, lines: [] };
+    current = {
+      file: file || "changes.diff",
+      status: "modified", // modified | added | deleted
+      added: 0,
+      removed: 0,
+      lines: [],
+    };
     sections.push(current);
   };
 
   for (const line of String(diffText).split("\n")) {
     if (line.startsWith("diff --git ")) {
-      const m = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
+      const m = line.match(/^diff --git (?:"?a\/(.+?)"?) (?:"?b\/(.+?)"?)$/);
       ensureCurrent(m ? m[2] : line.slice(11).trim());
       current.lines.push(line);
       continue;
@@ -62,12 +68,178 @@ export function splitUnifiedDiffByFile(diffText) {
     } else if (current.file === "changes.diff" && line.startsWith("+++ b/")) {
       current.file = line.slice(6).trim();
     }
+    if (line === "--- /dev/null" || line.startsWith("new file mode")) {
+      current.status = "added";
+    } else if (line === "+++ /dev/null" || line.startsWith("deleted file mode")) {
+      current.status = "deleted";
+    }
     if (line.startsWith("+") && !line.startsWith("+++")) current.added += 1;
     else if (line.startsWith("-") && !line.startsWith("---")) current.removed += 1;
     current.lines.push(line);
   }
 
   return sections;
+}
+
+function highlightInlineChangePair(oldText, newText) {
+  const a = String(oldText ?? "");
+  const b = String(newText ?? "");
+  if (!a || !b || a === b || a.length > 600 || b.length > 600) {
+    return { oldHtml: esc(a), newHtml: esc(b) };
+  }
+  let p = 0;
+  const minLen = Math.min(a.length, b.length);
+  while (p < minLen && a[p] === b[p]) p += 1;
+
+  let s = 0;
+  while (
+    s < minLen - p &&
+    a[a.length - 1 - s] === b[b.length - 1 - s]
+  ) {
+    s += 1;
+  }
+
+  // Only highlight when there is meaningful shared context so whole-line rewrites stay clean
+  if (p + s < 2) {
+    return { oldHtml: esc(a), newHtml: esc(b) };
+  }
+
+  const aMid = a.slice(p, a.length - s);
+  const bMid = b.slice(p, b.length - s);
+  const oldHtml =
+    esc(a.slice(0, p)) +
+    (aMid ? `<mark class="gh-mark-del">${esc(aMid)}</mark>` : "") +
+    esc(a.slice(a.length - s));
+  const newHtml =
+    esc(b.slice(0, p)) +
+    (bMid ? `<mark class="gh-mark-add">${esc(bMid)}</mark>` : "") +
+    esc(b.slice(b.length - s));
+  return { oldHtml, newHtml };
+}
+
+/**
+ * Render a single file's diff lines as a GitHub-style unified diff table
+ * with old/new line-number gutters, +/- markers, red/green line shading,
+ * and intra-line changed-span highlights.
+ */
+export function renderGitHubDiffTable(lines = []) {
+  const rows = [];
+  let oldLine = 1;
+  let newLine = 1;
+
+  for (const rawLine of lines) {
+    if (
+      rawLine.startsWith("diff --git ") ||
+      rawLine.startsWith("index ") ||
+      rawLine.startsWith("new file mode") ||
+      rawLine.startsWith("deleted file mode") ||
+      rawLine.startsWith("--- ") ||
+      rawLine.startsWith("+++ ")
+    ) {
+      continue;
+    }
+
+    if (rawLine.startsWith("@@")) {
+      const m = rawLine.match(/^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/);
+      if (m) {
+        oldLine = Number(m[1]);
+        newLine = Number(m[2]);
+      }
+      rows.push({ type: "hunk", text: rawLine });
+      continue;
+    }
+
+    if (rawLine.startsWith("+")) {
+      rows.push({
+        type: "add",
+        oldNum: "",
+        newNum: newLine++,
+        sign: "+",
+        text: rawLine.slice(1),
+        html: null,
+      });
+    } else if (rawLine.startsWith("-")) {
+      rows.push({
+        type: "del",
+        oldNum: oldLine++,
+        newNum: "",
+        sign: "-",
+        text: rawLine.slice(1),
+        html: null,
+      });
+    } else if (rawLine.startsWith("\\ No newline")) {
+      rows.push({ type: "meta", text: rawLine });
+    } else {
+      const body = rawLine.startsWith(" ") ? rawLine.slice(1) : rawLine;
+      rows.push({
+        type: "ctx",
+        oldNum: oldLine++,
+        newNum: newLine++,
+        sign: " ",
+        text: body,
+        html: null,
+      });
+    }
+  }
+
+  // Pair adjacent del + add blocks for GitHub-style intra-line word highlight
+  for (let i = 0; i < rows.length; ) {
+    if (rows[i].type !== "del") {
+      i += 1;
+      continue;
+    }
+    let delEnd = i;
+    while (delEnd < rows.length && rows[delEnd].type === "del") delEnd += 1;
+    let addEnd = delEnd;
+    while (addEnd < rows.length && rows[addEnd].type === "add") addEnd += 1;
+
+    const delCount = delEnd - i;
+    const addCount = addEnd - delEnd;
+    const pairCount = Math.min(delCount, addCount);
+    for (let k = 0; k < pairCount; k += 1) {
+      const delRow = rows[i + k];
+      const addRow = rows[delEnd + k];
+      const { oldHtml, newHtml } = highlightInlineChangePair(delRow.text, addRow.text);
+      delRow.html = oldHtml;
+      addRow.html = newHtml;
+    }
+    i = addEnd > delEnd ? addEnd : delEnd;
+  }
+
+  const trs = rows.map((r) => {
+    if (r.type === "hunk") {
+      return `<tr class="gh-row gh-hunk"><td class="gh-num">…</td><td class="gh-num">…</td><td class="gh-sign"></td><td class="gh-code">${esc(r.text)}</td></tr>`;
+    }
+    if (r.type === "meta") {
+      return `<tr class="gh-row gh-meta"><td class="gh-num"></td><td class="gh-num"></td><td class="gh-sign"></td><td class="gh-code">${esc(r.text)}</td></tr>`;
+    }
+    const cls =
+      r.type === "add" ? "gh-add" : r.type === "del" ? "gh-del" : "gh-ctx";
+    const codeHtml = r.html !== null ? r.html : esc(r.text);
+    return `<tr class="gh-row ${cls}"><td class="gh-num">${r.oldNum}</td><td class="gh-num">${r.newNum}</td><td class="gh-sign">${r.sign}</td><td class="gh-code">${codeHtml || " "}</td></tr>`;
+  });
+
+  return `<table class="gh-diff-table"><tbody>${trs.join("")}</tbody></table>`;
+}
+
+/**
+ * GitHub-style 5-square proportional diffstat bar (+ green / - red).
+ */
+export function renderDiffStatBlocks(added = 0, removed = 0) {
+  const total = Math.max(0, Number(added) || 0) + Math.max(0, Number(removed) || 0);
+  if (total === 0) return "";
+  const slots = 5;
+  let addBlocks = Math.round((added / total) * slots);
+  let delBlocks = Math.round((removed / total) * slots);
+  if (added > 0 && addBlocks === 0) addBlocks = 1;
+  if (removed > 0 && delBlocks === 0) delBlocks = 1;
+  while (addBlocks + delBlocks > slots) {
+    if (addBlocks >= delBlocks && addBlocks > 1) addBlocks -= 1;
+    else if (delBlocks > 1) delBlocks -= 1;
+    else break;
+  }
+  const neuBlocks = Math.max(0, slots - addBlocks - delBlocks);
+  return `<span class="gh-stat-bars" aria-hidden="true">${'<i class="gh-blk add"></i>'.repeat(addBlocks)}${'<i class="gh-blk del"></i>'.repeat(delBlocks)}${'<i class="gh-blk neu"></i>'.repeat(neuBlocks)}</span>`;
 }
 
 function renderInlineMarkdown(raw) {

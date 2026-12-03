@@ -901,6 +901,10 @@ export const TOOL_DEFINITIONS = [
           type: "boolean",
           default: false,
         },
+        refreshMeta: {
+          type: "boolean",
+          default: false,
+        },
       },
     },
   },

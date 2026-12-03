@@ -1,6 +1,8 @@
 import {
   cleanCommandSummary,
   esc,
+  renderDiffStatBlocks,
+  renderGitHubDiffTable,
   renderSafeMarkdown,
   splitUnifiedDiffByFile,
 } from "./formatters.mjs";
@@ -656,15 +658,25 @@ function buildStaticShell() {
   });
 
   const switchToThread = (nextId) => {
+    if (!nextId) return;
     closeMoreMenu(false);
     closeHistoryDrawer();
-    if (!beginThreadSwitch(state, nextId)) return;
+    const switched = beginThreadSwitch(state, nextId);
+    if (!switched) {
+      // Allow re-clicking a thread whose switch was in-flight or stale to force a fresh fetch
+      if (state.switching || state.displayedThreadId !== nextId) {
+        state.selectionEpoch += 1;
+        state.switching = true;
+      } else {
+        return;
+      }
+    }
     state.draftModel = null;
     state.draftEffort = null;
     state.lastTabRenderKey = "";
-    setToast("切换中…", "");
+    tabBodyEl.scrollTop = 0;
     renderAll();
-    pollOnce(true, { force: true });
+    pollOnce(false, { force: true, isSwitch: true });
   };
 
   document.getElementById("tabs-bar").addEventListener("click", (ev) => {
@@ -796,7 +808,7 @@ function buildStaticShell() {
       const cmd = uiCmd.dataset.uiCmd;
       if (cmd === "refresh") {
         state.lastTabRenderKey = "";
-        pollOnce(true, { force: true });
+        pollOnce(true, { force: true, refreshMeta: true });
       } else if (cmd === "open_harness") {
         state.activeTab = "harness";
         state.lastTabRenderKey = "";
@@ -1157,17 +1169,32 @@ function renderAll() {
   }
 
   const sel = snap.selected;
-  const selRunning = isRunningStatus(sel?.turnStatus);
+  const switchingTarget =
+    state.switching && state.selectedThreadId && sel?.threadId !== state.selectedThreadId
+      ? (snap.threads || []).find((t) => t.id === state.selectedThreadId) || {
+          id: state.selectedThreadId,
+          name: state.selectedThreadId.slice(0, 12),
+        }
+      : null;
+  const selRunning = switchingTarget ? true : isRunningStatus(sel?.turnStatus);
   if (!snap.daemon?.connected) daemonDot.className = "dot dot-danger";
-  else if (sel?.pendingRequests?.length > 0 || sel?.writerLocked) daemonDot.className = "dot dot-warn";
+  else if (!switchingTarget && (sel?.pendingRequests?.length > 0 || sel?.writerLocked)) daemonDot.className = "dot dot-warn";
   else if (selRunning) daemonDot.className = "dot dot-pulse";
   else daemonDot.className = "dot dot-live";
 
   const daemonInfo = snap.daemon?.connected
     ? `${snap.daemon.activeTransport || "daemon"}${snap.daemon.daemonVersion ? ` v${snap.daemon.daemonVersion}` : ""}`
     : "Daemon 未连接";
-  titleText.textContent = sel ? sel.name || sel.threadId.slice(0, 12) : "Codex Live";
-  titleBtn.title = [sel?.name || sel?.threadId || "Codex Live", sel?.cwd || "", daemonInfo]
+  titleText.textContent = switchingTarget
+    ? switchingTarget.name || switchingTarget.id.slice(0, 12)
+    : sel
+      ? sel.name || sel.threadId.slice(0, 12)
+      : "Codex Live";
+  titleBtn.title = [
+    switchingTarget?.name || sel?.name || sel?.threadId || "Codex Live",
+    switchingTarget?.cwd || sel?.cwd || "",
+    daemonInfo,
+  ]
     .filter(Boolean)
     .join(" · ");
 
@@ -1622,6 +1649,21 @@ function renderSelectedThread(snap) {
     btn.classList.toggle("active", k === state.activeTab);
   }
 
+  if (state.switching && state.selectedThreadId && sel?.threadId !== state.selectedThreadId) {
+    updateComposerState();
+    const targetMeta = (snap.threads || []).find((t) => t.id === state.selectedThreadId);
+    const targetLabel = targetMeta?.name || state.selectedThreadId.slice(0, 12);
+    topbarActions.innerHTML = "";
+    noticeSlot.innerHTML = "";
+    pendingSlot.innerHTML = "";
+    const switchKey = `switching::${state.activeTab}::${state.selectedThreadId}`;
+    if (state.lastTabRenderKey !== switchKey) {
+      state.lastTabRenderKey = switchKey;
+      tabBody.innerHTML = `<div class="canvas-col"><div class="switching-state"><span class="dot dot-pulse"></span><span>正在加载「${esc(targetLabel)}」…</span></div></div>`;
+    }
+    return;
+  }
+
   if (!sel) {
     updateComposerState();
     topbarActions.innerHTML = "";
@@ -1864,7 +1906,7 @@ function computeTabRenderKey(sel, harness) {
   const convSig = `${convMsgs.length}:${convMsgs.reduce((acc, m) => acc + (m?.text?.length || 0), 0)}`;
   const harnessSig =
     state.activeTab === "harness"
-      ? `${(harness?.lessons || []).map((l) => `${l.id}:${l.enabled}:${l.blockedCount || 0}`).join(",")}:${harness?.roi?.totalBlocked || 0}:${(sel.events || []).length}`
+      ? `${harness?.cwd || ""}:${(harness?.lessons || []).map((l) => `${l.id}:${l.enabled}:${l.blockedCount || 0}`).join(",")}:${harness?.roi?.totalBlocked || 0}:${(sel.events || []).length}`
       : "";
   const collapseSig = [...state.collapseOverrides.entries()]
     .filter(([k]) => !k.startsWith("cluster:"))
@@ -1873,6 +1915,8 @@ function computeTabRenderKey(sel, harness) {
   return [
     state.activeTab,
     state.workbenchFilter,
+    state.switching ? 1 : 0,
+    state.selectedThreadId || "",
     sel.threadId,
     sel.turnStatus,
     sel.activeItem?.itemId || "",
@@ -1880,6 +1924,9 @@ function computeTabRenderKey(sel, harness) {
     sel.seq || 0,
     sel.diffHash || "",
     (sel.diff || "").length,
+    sel.diffStats?.addedLines || 0,
+    sel.diffStats?.removedLines || 0,
+    (sel.diffStats?.files || []).join(","),
     (sel.streamingAgentMessage || "").length,
     (sel.streamingReasoning || "").length,
     convSig,
@@ -2333,18 +2380,13 @@ function renderWorkbenchTab(sel) {
           const def = sections.length <= 2 || idx === 0;
           const open = isSectionExpanded(state, key, def);
           const abs = sec.file.startsWith("/") ? sec.file : cwd ? `${cwd.replace(/\/+$/, "")}/${sec.file}` : sec.file;
-          const linesHtml = open
-            ? sec.lines
-                .filter((l) => !l.startsWith("diff --git "))
-                .map((line) => {
-                  let cls = "diff-line";
-                  if (line.startsWith("@@")) cls += " diff-hunk";
-                  else if (line.startsWith("+") && !line.startsWith("+++")) cls += " diff-add";
-                  else if (line.startsWith("-") && !line.startsWith("---")) cls += " diff-del";
-                  return `<div class="${cls}">${esc(line)}</div>`;
-                })
-                .join("")
-            : "";
+          const tableHtml = open ? renderGitHubDiffTable(sec.lines) : "";
+          const statusTag =
+            sec.status === "added"
+              ? `<span class="tag tag-live">新增</span>`
+              : sec.status === "deleted"
+                ? `<span class="tag tag-danger">删除</span>`
+                : "";
           const ctxBtn = canUpdateHostContext()
             ? (() => {
                 const ctxId = registerHostContextPayload(
@@ -2362,17 +2404,19 @@ function renderWorkbenchTab(sel) {
                 <button type="button" class="acc-toggle" data-acc-key="${esc(key)}" data-acc-default="${def}">
                   <span class="acc-left">
                     <span class="chev">${icon("chevron", 11)}</span>
+                    ${statusTag}
                     <span class="diff-file-name" title="${esc(sec.file)}">${esc(sec.file)}</span>
                   </span>
                   <span class="acc-right mono">
                     <span class="diff-plus">+${sec.added}</span>
                     <span class="diff-minus">-${sec.removed}</span>
+                    ${renderDiffStatBlocks(sec.added, sec.removed)}
                   </span>
                 </button>
                 ${ctxBtn}
                 <button type="button" class="btn-ghost btn-xs" data-open-file="${esc(abs)}">打开</button>
               </div>
-              ${open ? `<div class="diff-view">${linesHtml}</div>` : ""}
+              ${open ? `<div class="diff-view">${tableHtml}</div>` : ""}
             </div>
           `;
         })
@@ -2487,18 +2531,25 @@ function renderHarnessTab(sel, harness) {
   return `${subHead}${roiBar}${lessonsBlock}${eventsBlock}`;
 }
 
-async function pollOnce(manual = false, { force = false } = {}) {
+async function pollOnce(manual = false, { force = false, isSwitch = false, refreshMeta = false } = {}) {
   if (!force && state.inFlightPolls > 0) return;
-  if (state.inFlightPolls >= 3) return;
+  if (state.inFlightPolls >= 3) {
+    // Coalesce instead of dropping: fire immediately as soon as a slot frees up
+    state.pendingPollForce = true;
+    return;
+  }
 
   const myEpoch = state.selectionEpoch;
   const requestedThreadId = state.selectedThreadId || undefined;
   const cachedHashForThread =
-    !manual && requestedThreadId && state.cachedDiffThreadId === requestedThreadId
+    !manual &&
+    !isSwitch &&
+    requestedThreadId &&
+    state.cachedDiffThreadId === requestedThreadId
       ? state.cachedDiffHash || undefined
       : undefined;
   const lastSeq =
-    requestedThreadId && state.displayedThreadId === requestedThreadId
+    !isSwitch && requestedThreadId && state.displayedThreadId === requestedThreadId
       ? state.snapshot?.selected?.seq
       : undefined;
 
@@ -2506,10 +2557,14 @@ async function pollOnce(manual = false, { force = false } = {}) {
   try {
     const res = await host.callTool("codex_ui_snapshot", {
       threadId: requestedThreadId,
-      includeDiff: state.activeTab === "workbench" || state.activeTab === "live",
+      includeDiff:
+        isSwitch ||
+        state.activeTab === "workbench" ||
+        state.activeTab === "live",
       lastDiffHash: cachedHashForThread,
       lastSeq,
-      forceRefresh: manual,
+      forceRefresh: Boolean(manual),
+      refreshMeta: Boolean(refreshMeta || manual),
     });
     if (res?.structuredContent) {
       const applied = applySnapshot(res.structuredContent, {
@@ -2519,15 +2574,18 @@ async function pollOnce(manual = false, { force = false } = {}) {
       if (applied && manual) setToast("已刷新", "");
     }
   } catch (err) {
-    if (manual && myEpoch === state.selectionEpoch) {
+    if ((manual || isSwitch) && myEpoch === state.selectionEpoch) {
       setToast(`刷新失败: ${err?.message || err}`, "err");
     }
   } finally {
     state.inFlightPolls = Math.max(0, state.inFlightPolls - 1);
-    if (state.livePolling && myEpoch === state.selectionEpoch) {
+    if (state.pendingPollForce && state.inFlightPolls < 3) {
+      state.pendingPollForce = false;
+      pollOnce(false, { force: true, isSwitch: state.switching });
+    } else if (state.livePolling && state.inFlightPolls === 0) {
       const selRunning = isRunningStatus(state.snapshot?.selected?.turnStatus);
       const anyRunning = (state.snapshot?.counts?.running || 0) > 0;
-      schedulePoll(selRunning ? 750 : anyRunning ? 1200 : 2500);
+      schedulePoll(state.switching ? 200 : selRunning ? 750 : anyRunning ? 1200 : 2500);
     }
   }
 }

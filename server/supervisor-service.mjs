@@ -2976,10 +2976,11 @@ export class SupervisorService {
     }
     pushCwd(process.cwd());
 
+    const refreshMeta = Boolean(args.refreshMeta);
     const [modelCatalog, accountQuota] = connection.connected
       ? await Promise.all([
-          this._getModelCatalog({ force: forceRefresh }),
-          this._getAccountQuota({ force: forceRefresh }),
+          this._getModelCatalog({ force: refreshMeta }),
+          this._getAccountQuota({ force: refreshMeta }),
         ])
       : [
           this._modelCatalogCache.data || {
@@ -3447,19 +3448,54 @@ export class SupervisorService {
             text: cleanText,
           });
         } else if (item.type === "fileChange" && Array.isArray(item.changes)) {
+          const baseDir = t.cwd ? String(t.cwd).replace(/\/+$/, "") : "";
           for (const ch of item.changes) {
-            if (ch?.path) touchedFiles.add(ch.path);
+            let fileLabel = String(ch?.path || "file").trim();
+            if (baseDir && fileLabel.startsWith(`${baseDir}/`)) {
+              fileLabel = fileLabel.slice(baseDir.length + 1);
+            }
+            if (fileLabel) touchedFiles.add(fileLabel);
             if (ch?.diff) {
-              diffChunks.push(
-                `diff --git a/${ch.path || "file"} b/${ch.path || "file"}\n+++ b/${ch.path || "file"}\n${ch.diff}`,
-              );
+              const rawDiff = String(ch.diff).replace(/\r\n/g, "\n");
+              const kindType =
+                typeof ch.kind === "object" ? ch.kind?.type : ch.kind;
+              const looksUnified =
+                /^(?:diff --git |--- |\+\+\+ |@@ )/m.test(rawDiff);
+              if (looksUnified) {
+                if (rawDiff.startsWith("diff --git ")) {
+                  diffChunks.push(rawDiff);
+                } else {
+                  const hasHeaders = /^--- |\+\+\+ /m.test(rawDiff);
+                  diffChunks.push(
+                    hasHeaders
+                      ? `diff --git a/${fileLabel} b/${fileLabel}\n${rawDiff}`
+                      : `diff --git a/${fileLabel} b/${fileLabel}\n--- a/${fileLabel}\n+++ b/${fileLabel}\n${rawDiff}`,
+                  );
+                }
+              } else {
+                // Codex emits raw file content (without +/- prefixes) for `add` / `delete` fileChange items
+                const rawLines = rawDiff.endsWith("\n")
+                  ? rawDiff.slice(0, -1).split("\n")
+                  : rawDiff.split("\n");
+                if (kindType === "delete") {
+                  const body = rawLines.map((l) => `-${l}`).join("\n");
+                  diffChunks.push(
+                    `diff --git a/${fileLabel} b/${fileLabel}\n--- a/${fileLabel}\n+++ /dev/null\n@@ -1,${rawLines.length} +0,0 @@\n${body}`,
+                  );
+                } else {
+                  const body = rawLines.map((l) => `+${l}`).join("\n");
+                  diffChunks.push(
+                    `diff --git a/${fileLabel} b/${fileLabel}\n--- /dev/null\n+++ b/${fileLabel}\n@@ -0,0 +1,${rawLines.length} @@\n${body}`,
+                  );
+                }
+              }
             }
           }
         }
       }
     }
 
-    const combinedDiff = diffChunks.join("\n").slice(0, 40000);
+    const combinedDiff = diffChunks.join("\n").slice(0, 80000);
     const diffHash = computeDiffHash(combinedDiff);
     const diffUnchanged = Boolean(
       includeDiff && lastDiffHash && diffHash && lastDiffHash === diffHash,
