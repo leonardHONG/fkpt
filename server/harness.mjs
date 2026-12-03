@@ -111,16 +111,38 @@ export function jaccardSimilarity(a, b) {
   return union === 0 ? 0 : inter / union;
 }
 
+const MAX_HARNESS_REGEX_LENGTH = 256;
+// Reject common catastrophic backtracking structures (nested quantifiers, backreferences)
+const UNSAFE_NESTED_QUANTIFIER_RE = /\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)\s*(?:[+*?]|\{\s*\d)/;
+const UNSAFE_BACKREF_RE = /\\[1-9]/;
+
+export function validateSafeRegexPattern(raw) {
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw new Error("Regex guard pattern must be a non-empty string.");
+  }
+  const pattern = raw.trim();
+  if (pattern.length > MAX_HARNESS_REGEX_LENGTH) {
+    throw new Error(
+      `Regex guard pattern too long (${pattern.length} > ${MAX_HARNESS_REGEX_LENGTH} chars).`,
+    );
+  }
+  if (UNSAFE_NESTED_QUANTIFIER_RE.test(pattern) || UNSAFE_BACKREF_RE.test(pattern)) {
+    throw new Error(
+      `Unsafe regex guard pattern rejected (potential catastrophic backtracking / ReDoS): ${pattern}`,
+    );
+  }
+  // Verify valid JS RegExp syntax
+  new RegExp(pattern, "i");
+  return pattern;
+}
+
 function sanitizeForbidDiffRegex(raw) {
   if (!raw) return null;
   const list = Array.isArray(raw) ? raw : [raw];
   const cleaned = [];
   for (const item of list) {
     if (typeof item !== "string" || !item.trim()) continue;
-    const pattern = item.trim();
-    // Validate regex compiles cleanly
-    new RegExp(pattern, "i");
-    cleaned.push(pattern);
+    cleaned.push(validateSafeRegexPattern(item));
   }
   if (cleaned.length === 0) return null;
   const unique = [...new Set(cleaned)];
@@ -132,10 +154,7 @@ function sanitizeGuard(guard) {
   const cleaned = {};
 
   if (typeof guard.blockCommandRegex === "string" && guard.blockCommandRegex.trim()) {
-    const pattern = guard.blockCommandRegex.trim();
-    // Validate regex compiles cleanly
-    new RegExp(pattern, "i");
-    cleaned.blockCommandRegex = pattern;
+    cleaned.blockCommandRegex = validateSafeRegexPattern(guard.blockCommandRegex);
   }
 
   if (Array.isArray(guard.forbidPaths)) {
@@ -644,7 +663,9 @@ export class HarnessStore {
     const commandGuards = [];
     const forbidPathGuards = [];
     const forbidDiffGuards = [];
+    const rejectedGuards = [];
 
+    // 1. Prompt guardrails (budgeted by maxRules & maxChars)
     for (const lesson of allEnabled) {
       if (selected.length >= maxRules) break;
       const sevTag = String(lesson.severity || "medium").toUpperCase();
@@ -660,13 +681,26 @@ export class HarnessStore {
       lines.push(line);
       charCount += line.length + 1;
       selected.push(lesson);
+    }
 
+    // 2. Runtime hard guards — compiled independently from ALL enabled lessons
+    //    so prompt display budgets NEVER silently disable active enforcement!
+    for (const lesson of allEnabled) {
       if (lesson.guard?.blockCommandRegex) {
-        commandGuards.push({
-          lessonId: lesson.id,
-          rule: lesson.rule,
-          pattern: lesson.guard.blockCommandRegex,
-        });
+        try {
+          const safePattern = validateSafeRegexPattern(lesson.guard.blockCommandRegex);
+          commandGuards.push({
+            lessonId: lesson.id,
+            rule: lesson.rule,
+            pattern: safePattern,
+          });
+        } catch (err) {
+          rejectedGuards.push({
+            lessonId: lesson.id,
+            kind: "blockCommandRegex",
+            error: err?.message || String(err),
+          });
+        }
       }
       if (Array.isArray(lesson.guard?.forbidPaths)) {
         for (const p of lesson.guard.forbidPaths) {
@@ -682,11 +716,20 @@ export class HarnessStore {
           ? lesson.guard.forbidDiffRegex
           : [lesson.guard.forbidDiffRegex];
         for (const pat of pats) {
-          forbidDiffGuards.push({
-            lessonId: lesson.id,
-            rule: lesson.rule,
-            pattern: pat,
-          });
+          try {
+            const safePattern = validateSafeRegexPattern(pat);
+            forbidDiffGuards.push({
+              lessonId: lesson.id,
+              rule: lesson.rule,
+              pattern: safePattern,
+            });
+          } catch (err) {
+            rejectedGuards.push({
+              lessonId: lesson.id,
+              kind: "forbidDiffRegex",
+              error: err?.message || String(err),
+            });
+          }
         }
       }
     }
@@ -699,6 +742,7 @@ export class HarnessStore {
         forbidPathGuards,
         forbidDiffGuards,
       },
+      rejectedGuards,
       routing: {
         stackTags,
         routedByContext: Boolean(routingContext),

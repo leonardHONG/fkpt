@@ -75,6 +75,7 @@ function buildStaticShell() {
             <span>Codex Live</span>
             <span id="daemon-dot" class="dot dot-idle"></span>
           </div>
+          <button id="btn-history-toggle" class="btn-ghost" title="展开或收起历史会话侧栏">${icon("history", 12)}<span>历史会话</span></button>
           <button id="btn-new-session" class="btn-primary btn-new-session" title="在共享守护进程上创建全新受监工 Codex 会话（自带实时流、随时硬打断，绝不撞桌面端锁）">${icon("plus", 12)}<span>新建会话</span></button>
           <span id="daemon-pill" class="pill">连接中…</span>
           <span id="counts-pill" class="pill" style="display:none"></span>
@@ -158,6 +159,7 @@ function buildStaticShell() {
       </section>
 
       <div class="compact-picker">
+        <button id="btn-compact-history" type="button" class="btn-ghost btn-xs" title="打开按项目聚类的历史会话列表">${icon("history", 12)}<span>历史会话</span></button>
         <select id="compact-thread-select" aria-label="选择 Codex 会话"></select>
         <select id="compact-filter-select" class="compact-filter-select" aria-label="筛选会话">
           <option value="all">全部</option>
@@ -168,7 +170,12 @@ function buildStaticShell() {
       </div>
 
       <div class="workspace">
-        <aside class="sidebar">
+        <div id="sidebar-backdrop" class="sidebar-backdrop"></div>
+        <aside id="history-sidebar" class="sidebar" aria-label="历史会话">
+          <div class="sidebar-title-bar">
+            <span class="sidebar-title-label">${icon("history", 12)}<span>历史会话</span></span>
+            <button id="btn-sidebar-close" type="button" class="btn-ghost btn-icon btn-xs sidebar-close-btn" title="收起历史会话">${icon("x", 12)}</button>
+          </div>
           <div class="sidebar-controls">
             <div class="sidebar-search-wrap">
               <span class="sidebar-search-icon">${icon("search", 12)}</span>
@@ -195,12 +202,21 @@ function buildStaticShell() {
           <div id="live-banner-slot"></div>
           <div id="pending-slot"></div>
           <nav class="tabs" id="tabs-bar">
-            <button class="tab-btn active" data-tab="live">实时流</button>
-            <button class="tab-btn" data-tab="diff">代码 Diff</button>
-            <button class="tab-btn" data-tab="commands">终端命令</button>
-            <button class="tab-btn" data-tab="harness">事件 &amp; Harness</button>
+            <div class="tabs-left">
+              <button class="tab-btn active" data-tab="live">实时流</button>
+              <button class="tab-btn" data-tab="workbench">Diff &amp; 终端</button>
+              <button class="tab-btn hidden" data-tab="diff">代码 Diff</button>
+              <button class="tab-btn hidden" data-tab="commands">终端命令</button>
+              <button class="tab-btn" data-tab="harness">事件 &amp; Harness</button>
+            </div>
+            <div class="tabs-right">
+              <button id="btn-toggle-merge-tabs" type="button" class="btn-ghost btn-xs" title="合并或拆分代码 Diff 与终端命令栏">${icon("columns", 11)}<span>拆分栏</span></button>
+            </div>
           </nav>
-          <section id="tab-body" class="tab-body"></section>
+          <div class="tab-body-wrap">
+            <section id="tab-body" class="tab-body"></section>
+            <button id="btn-scroll-bottom" type="button" class="scroll-bottom-btn hidden" title="滚回实时流底部">${icon("arrowDown", 11)}<span>回到底部</span></button>
+          </div>
           <footer class="composer">
             <div id="attach-bar" class="attach-bar hidden">
               <input id="attach-mentions" class="attach-input" type="text" placeholder="@关键文件引用（逗号分隔，如 src/auth.ts, package.json）" autocomplete="off" />
@@ -273,7 +289,67 @@ function buildStaticShell() {
     syncFilterControls(ev.target.value);
   });
 
-  // Close more-actions popover on outside click or Escape
+  const sidebarEl = document.getElementById("history-sidebar");
+  const backdropEl = document.getElementById("sidebar-backdrop");
+  const tabBodyEl = document.getElementById("tab-body");
+  const scrollBottomBtn = document.getElementById("btn-scroll-bottom");
+
+  const isNarrowViewport = () => window.innerWidth < 740;
+
+  const syncSidebarVisibility = () => {
+    if (!sidebarEl || !backdropEl) return;
+    sidebarEl.classList.toggle("drawer-open", Boolean(state.sidebarDrawerOpen));
+    backdropEl.classList.toggle("visible", Boolean(state.sidebarDrawerOpen));
+    sidebarEl.classList.toggle(
+      "collapsed-desktop",
+      Boolean(state.sidebarCollapsedDesktop),
+    );
+  };
+
+  const toggleHistorySidebar = () => {
+    if (isNarrowViewport()) {
+      state.sidebarDrawerOpen = !state.sidebarDrawerOpen;
+    } else {
+      state.sidebarCollapsedDesktop = !state.sidebarCollapsedDesktop;
+    }
+    syncSidebarVisibility();
+    if (state.sidebarDrawerOpen && sidebarSearchEl) {
+      sidebarSearchEl.focus();
+    }
+  };
+
+  const closeHistoryDrawer = () => {
+    if (!state.sidebarDrawerOpen) return;
+    state.sidebarDrawerOpen = false;
+    syncSidebarVisibility();
+  };
+
+  document.getElementById("btn-history-toggle").addEventListener("click", toggleHistorySidebar);
+  document.getElementById("btn-compact-history").addEventListener("click", () => {
+    state.sidebarDrawerOpen = !state.sidebarDrawerOpen;
+    syncSidebarVisibility();
+    if (state.sidebarDrawerOpen && sidebarSearchEl) sidebarSearchEl.focus();
+  });
+  document.getElementById("btn-sidebar-close").addEventListener("click", closeHistoryDrawer);
+  backdropEl.addEventListener("click", closeHistoryDrawer);
+
+  const updateScrollBottomBtn = () => {
+    if (!tabBodyEl || !scrollBottomBtn) return;
+    const distFromBottom =
+      tabBodyEl.scrollHeight - tabBodyEl.scrollTop - tabBodyEl.clientHeight;
+    const show =
+      state.activeTab === "live" &&
+      tabBodyEl.scrollHeight > tabBodyEl.clientHeight + 160 &&
+      distFromBottom > 120;
+    scrollBottomBtn.classList.toggle("hidden", !show);
+  };
+
+  tabBodyEl.addEventListener("scroll", updateScrollBottomBtn, { passive: true });
+  scrollBottomBtn.addEventListener("click", () => {
+    tabBodyEl.scrollTo({ top: tabBodyEl.scrollHeight, behavior: "smooth" });
+  });
+
+  // Close more-actions popover or narrow history drawer on Escape
   document.addEventListener("click", (ev) => {
     if (!state.moreMenuOpen) return;
     if (!ev.target.closest(".more-menu-wrap")) {
@@ -281,8 +357,9 @@ function buildStaticShell() {
     }
   });
   document.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape" && state.moreMenuOpen) {
-      closeMoreMenu(true);
+    if (ev.key === "Escape") {
+      if (state.moreMenuOpen) closeMoreMenu(true);
+      if (state.sidebarDrawerOpen) closeHistoryDrawer();
     }
   });
 
@@ -426,6 +503,7 @@ function buildStaticShell() {
 
   const switchToThread = (nextId) => {
     closeMoreMenu(false);
+    closeHistoryDrawer();
     if (!beginThreadSwitch(state, nextId)) return;
     state.lastTabRenderKey = "";
     setToast("正在切换会话…", "");
@@ -440,11 +518,38 @@ function buildStaticShell() {
     });
 
   document.getElementById("tabs-bar").addEventListener("click", (ev) => {
+    const mergeToggle = ev.target.closest("#btn-toggle-merge-tabs");
+    if (mergeToggle) {
+      state.mergeDiffAndCommands = !state.mergeDiffAndCommands;
+      if (state.mergeDiffAndCommands) {
+        if (state.activeTab === "diff") {
+          state.activeTab = "workbench";
+          state.workbenchFilter = "diff";
+        } else if (state.activeTab === "commands") {
+          state.activeTab = "workbench";
+          state.workbenchFilter = "commands";
+        }
+      } else if (state.activeTab === "workbench") {
+        state.activeTab = state.workbenchFilter === "commands" ? "commands" : "diff";
+      }
+      state.lastTabRenderKey = "";
+      renderAll();
+      return;
+    }
+
     const btn = ev.target.closest("button[data-tab]");
     if (!btn) return;
     state.activeTab = btn.dataset.tab;
     state.lastTabRenderKey = "";
     renderAll();
+    if (
+      (state.activeTab === "diff" || state.activeTab === "workbench") &&
+      state.snapshot?.selected &&
+      !state.snapshot.selected.diff &&
+      state.snapshot.selected.diffHash
+    ) {
+      pollOnce(false, { force: true });
+    }
   });
 
   const input = document.getElementById("steer-input");
@@ -778,6 +883,26 @@ function buildStaticShell() {
   });
 
   document.getElementById("tab-body").addEventListener("click", async (ev) => {
+    const wbFilterBtn = ev.target.closest("button[data-wb-filter]");
+    if (wbFilterBtn) {
+      state.workbenchFilter = wbFilterBtn.dataset.wbFilter || "all";
+      state.lastTabRenderKey = "";
+      renderAll();
+      return;
+    }
+
+    const copyBtn = ev.target.closest("button[data-copy-id]");
+    if (copyBtn) {
+      ev.stopPropagation();
+      const text = copyPayloads.get(copyBtn.dataset.copyId);
+      if (text !== undefined) {
+        copyTextToClipboard(text).then((ok) => {
+          setToast(ok ? "已复制完整内容到剪贴板" : "复制失败，请手动选中复制", ok ? "ok" : "err");
+        });
+      }
+      return;
+    }
+
     const ctxBtn = ev.target.closest("button[data-ctx-id]");
     if (ctxBtn) {
       ev.stopPropagation();
@@ -874,10 +999,40 @@ function buildStaticShell() {
 }
 
 const hostContextPayloads = new Map();
+const copyPayloads = new Map();
 
 function registerHostContextPayload(id, label, text) {
   hostContextPayloads.set(id, { label, text });
   return id;
+}
+
+function registerCopyPayload(id, text) {
+  copyPayloads.set(id, String(text || ""));
+  return id;
+}
+
+async function copyTextToClipboard(text) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback below
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
 }
 
 function canUpdateHostContext() {
@@ -1261,26 +1416,56 @@ function renderSelectedThread(snap) {
   const pendingSlot = document.getElementById("pending-slot");
   const tabBody = document.getElementById("tab-body");
 
-  // Update tabs with clean numeric badge pills
+  // Update tabs with clean numeric badge pills & merged/split Diff+Commands mode
+  const fCount = sel?.diffStats?.files?.length || 0;
+  const cCount = sel?.commands?.length || 0;
+  const lCount = snap.harness?.lessons?.length || 0;
+  const wbTotal = fCount + cCount;
+
+  const mergeBtn = document.getElementById("btn-toggle-merge-tabs");
+  if (mergeBtn) {
+    mergeBtn.innerHTML = state.mergeDiffAndCommands
+      ? `${icon("columns", 11)}<span>拆分栏</span>`
+      : `${icon("layers", 11)}<span>合并 Diff/终端</span>`;
+    mergeBtn.title = state.mergeDiffAndCommands
+      ? "将 Diff & 终端 拆分为两个独立标签页"
+      : "将代码 Diff 与终端命令压缩合并到一个标签栏";
+  }
+
   const tabBtns = document.querySelectorAll("#tabs-bar .tab-btn");
   for (const btn of tabBtns) {
     const k = btn.dataset.tab;
-    btn.classList.toggle("active", k === state.activeTab);
-    if (k === "diff") {
-      const fCount = sel?.diffStats?.files?.length || 0;
+    if (k === "workbench") {
+      btn.classList.toggle("hidden", !state.mergeDiffAndCommands);
+      btn.innerHTML =
+        wbTotal > 0
+          ? `Diff &amp; 终端 <span class="tab-badge">${wbTotal}</span>`
+          : "Diff &amp; 终端";
+    } else if (k === "diff") {
+      btn.classList.toggle("hidden", state.mergeDiffAndCommands);
       btn.innerHTML =
         fCount > 0 ? `代码 Diff <span class="tab-badge">${fCount}</span>` : "代码 Diff";
     } else if (k === "commands") {
-      const cCount = sel?.commands?.length || 0;
+      btn.classList.toggle("hidden", state.mergeDiffAndCommands);
       btn.innerHTML =
         cCount > 0 ? `终端命令 <span class="tab-badge">${cCount}</span>` : "终端命令";
     } else if (k === "harness") {
-      const lCount = snap.harness?.lessons?.length || 0;
       btn.innerHTML =
         lCount > 0
           ? `事件 &amp; Harness <span class="tab-badge">${lCount}</span>`
           : "事件 &amp; Harness";
     }
+    btn.classList.toggle("active", k === state.activeTab);
+  }
+
+  // Update History toggle badge on topbar
+  const histBtn = document.getElementById("btn-history-toggle");
+  if (histBtn) {
+    const totalThreads = (snap.threads || []).length;
+    histBtn.innerHTML =
+      totalThreads > 0
+        ? `${icon("history", 12)}<span>历史会话</span><span class="tab-badge">${totalThreads}</span>`
+        : `${icon("history", 12)}<span>历史会话</span>`;
   }
 
   if (!sel) {
@@ -1715,13 +1900,16 @@ function renderSelectedThread(snap) {
   }
   state.lastTabRenderKey = tabRenderKey;
   hostContextPayloads.clear();
+  copyPayloads.clear();
 
   const prevScrollTop = tabBody.scrollTop;
   const nearBottom =
-    tabBody.scrollHeight - tabBody.scrollTop - tabBody.clientHeight < 40;
+    tabBody.scrollHeight - tabBody.scrollTop - tabBody.clientHeight < 60;
 
   if (state.activeTab === "live") {
     tabBody.innerHTML = renderLiveTab(sel);
+  } else if (state.activeTab === "workbench") {
+    tabBody.innerHTML = renderWorkbenchTab(sel);
   } else if (state.activeTab === "diff") {
     tabBody.innerHTML = renderDiffTab(sel);
   } else if (state.activeTab === "commands") {
@@ -1735,13 +1923,26 @@ function renderSelectedThread(snap) {
   } else {
     tabBody.scrollTop = prevScrollTop;
   }
+
+  const scrollBtn = document.getElementById("btn-scroll-bottom");
+  if (scrollBtn) {
+    const dist = tabBody.scrollHeight - tabBody.scrollTop - tabBody.clientHeight;
+    scrollBtn.classList.toggle(
+      "hidden",
+      !(state.activeTab === "live" && tabBody.scrollHeight > tabBody.clientHeight + 160 && dist > 120),
+    );
+  }
 }
 
 function computeTabRenderKey(sel, harness) {
   const cmdsSig = (sel.commands || [])
-    .slice(-8)
+    .slice(-10)
     .map((c) => `${c.itemId}:${c.status}:${c.exitCode}:${(c.outputTail || "").length}`)
     .join("|");
+  const convMsgs = Array.isArray(sel.conversationMessages)
+    ? sel.conversationMessages
+    : sel.agentMessages || [];
+  const convSig = `${convMsgs.length}:${convMsgs.reduce((acc, m) => acc + (m?.text?.length || 0), 0)}`;
   const harnessSig =
     state.activeTab === "harness"
       ? `${(harness?.lessons || []).map((l) => `${l.id}:${l.enabled}:${l.blockedCount || 0}`).join(",")}:${harness?.roi?.totalBlocked || 0}:${(sel.events || []).length}`
@@ -1752,13 +1953,16 @@ function computeTabRenderKey(sel, harness) {
     .join(",");
   return [
     state.activeTab,
+    state.mergeDiffAndCommands ? 1 : 0,
+    state.workbenchFilter,
     sel.threadId,
     sel.turnStatus,
     sel.seq || 0,
     sel.diffHash || "",
+    (sel.diff || "").length,
     (sel.streamingAgentMessage || "").length,
     (sel.streamingReasoning || "").length,
-    (sel.agentMessages || []).length,
+    convSig,
     (sel.anomalies || []).length,
     sel.lastReviewReport?.completedAt || 0,
     sel.lastStructuredDelivery?.summary?.length || 0,
@@ -2080,30 +2284,79 @@ function renderLiveTab(sel) {
     `);
   }
 
-  const agentMsg =
-    sel.streamingAgentMessage ||
-    sel.agentMessages?.[sel.agentMessages.length - 1]?.text ||
-    "";
-  if (agentMsg) {
-    const msgKey = `reply:${tid}`;
-    const msgOpen = isSectionExpanded(state, msgKey, true);
-    const preview = agentMsg.replace(/\s+/g, " ").slice(0, 90);
+  // Full scrollable chronological conversation stream (preserves ALL user prompts + FULL Codex replies!)
+  const rawTranscript =
+    Array.isArray(sel.conversationMessages) && sel.conversationMessages.length > 0
+      ? sel.conversationMessages
+      : (sel.agentMessages || []).map((m, idx) => ({
+          id: m.itemId || `am_${idx}`,
+          role: "assistant",
+          phase: m.phase || null,
+          ts: m.ts || null,
+          text: m.text || "",
+        }));
+
+  const streamingText = String(sel.streamingAgentMessage || "").trim();
+  const hasConversation = rawTranscript.length > 0 || Boolean(streamingText);
+
+  if (hasConversation) {
+    const cards = rawTranscript
+      .filter((m) => m && String(m.text || "").trim())
+      .map((m, idx) => {
+        const isUser = m.role === "user";
+        const isCommentary = !isUser && m.phase === "commentary";
+        const copyId = registerCopyPayload(`msg:${tid}:${m.id || idx}`, m.text);
+        const roleIcon = isUser ? icon("user", 12) : icon("chat", 12);
+        const roleLabel = isUser
+          ? "指令"
+          : isCommentary
+            ? "过程说明"
+            : "Codex 回复";
+        const timeStr = m.ts ? new Date(m.ts).toLocaleTimeString() : "";
+        const cardCls = isUser
+          ? "msg-card msg-user"
+          : isCommentary
+            ? "msg-card msg-commentary"
+            : "msg-card msg-assistant";
+        return `
+          <article class="${cardCls}">
+            <div class="msg-card-head">
+              <span class="msg-card-role">${roleIcon}<span>${roleLabel}</span></span>
+              <span class="msg-card-meta">
+                ${timeStr ? `<span>${esc(timeStr)}</span>` : ""}
+                <button type="button" class="btn-ghost btn-xs" data-copy-id="${esc(copyId)}" title="复制完整内容">${icon("copy", 11)}<span>复制</span></button>
+              </span>
+            </div>
+            <div class="msg-card-body">
+              <div class="md-body">${renderSafeMarkdown(m.text)}</div>
+            </div>
+          </article>
+        `;
+      });
+
+    if (streamingText) {
+      const copyId = registerCopyPayload(`msg:${tid}:streaming`, streamingText);
+      cards.push(`
+        <article class="msg-card msg-assistant msg-streaming">
+          <div class="msg-card-head">
+            <span class="msg-card-role"><span class="dot dot-pulse"></span><span>Codex 实时生成中…</span></span>
+            <span class="msg-card-meta">
+              <button type="button" class="btn-ghost btn-xs" data-copy-id="${esc(copyId)}" title="复制当前内容">${icon("copy", 11)}<span>复制</span></button>
+            </span>
+          </div>
+          <div class="msg-card-body">
+            <div class="md-body">${renderSafeMarkdown(streamingText)}</div>
+          </div>
+        </article>
+      `);
+    }
+
     blocks.push(`
-      <div class="card ${msgOpen ? "open" : ""}">
-        <button type="button" class="acc-toggle" data-acc-key="${esc(msgKey)}" data-acc-default="true">
-          <span class="acc-left">
-            <span class="chev">${icon("chevron", 11)}</span>
-            ${icon("chat", 13)}
-            <span>Codex 回复</span>
-            ${!msgOpen ? `<span class="acc-preview">${esc(preview)}</span>` : ""}
-          </span>
-          <span class="acc-right">${sel.streamingAgentMessage ? "生成中…" : "最新消息"}</span>
-        </button>
-        ${
-          msgOpen
-            ? `<div class="card-body"><div class="md-body">${renderSafeMarkdown(agentMsg)}</div></div>`
-            : ""
-        }
+      <div class="transcript-stream">
+        <div class="transcript-header-row">
+          <span>完整对话流（共 ${cards.length} 条，支持滚轮浏览全文）</span>
+        </div>
+        ${cards.join("")}
       </div>
     `);
   }
@@ -2140,9 +2393,11 @@ function renderLiveTab(sel) {
   const recentCmds = allCmds.slice(-6).reverse();
   if (recentCmds.length > 0) {
     const grpKey = `cmdgrp:${tid}`;
-    const grpOpen = isSectionExpanded(state, grpKey, true);
     const failCount = allCmds.filter((c) => c.exitCode !== null && c.exitCode !== 0).length;
     const runCount = allCmds.filter((c) => c.status === "inProgress").length;
+    // Auto-open on Live tab only when commands are running or failing; otherwise stay compact so full reply stream leads
+    const grpDefault = runCount > 0 || failCount > 0;
+    const grpOpen = isSectionExpanded(state, grpKey, grpDefault);
     const summaryBadge = runCount
       ? `<span class="pill pill-running">运行中 ${runCount}</span>`
       : failCount
@@ -2151,7 +2406,7 @@ function renderLiveTab(sel) {
 
     blocks.push(`
       <div class="cmd-group ${grpOpen ? "open" : ""}">
-        <button type="button" class="acc-toggle" data-acc-key="${esc(grpKey)}" data-acc-default="true">
+        <button type="button" class="acc-toggle" data-acc-key="${esc(grpKey)}" data-acc-default="${grpDefault}">
           <span class="acc-left">
             <span class="chev">${icon("chevron", 11)}</span>
             ${icon("terminal", 13)}
@@ -2177,6 +2432,101 @@ function renderLiveTab(sel) {
     `;
   }
   return blocks.join("");
+}
+
+function renderWorkbenchTab(sel) {
+  const tid = sel.threadId;
+  const fCount = sel.diffStats?.files?.length || 0;
+  const cCount = (sel.commands || []).length;
+  const filter = state.workbenchFilter || "all";
+
+  const filterBar = `
+    <div class="workbench-bar">
+      <div class="workbench-seg" role="tablist" aria-label="压缩栏筛选">
+        <button type="button" class="workbench-seg-btn ${filter === "all" ? "active" : ""}" data-wb-filter="all">全部 (${fCount + cCount})</button>
+        <button type="button" class="workbench-seg-btn ${filter === "diff" ? "active" : ""}" data-wb-filter="diff">代码 Diff (${fCount})</button>
+        <button type="button" class="workbench-seg-btn ${filter === "commands" ? "active" : ""}" data-wb-filter="commands">终端命令 (${cCount})</button>
+      </div>
+      <span style="font-size:11px;color:var(--fg-3)">代码变更与终端输出合并视图</span>
+    </div>
+  `;
+
+  if (fCount === 0 && cCount === 0 && !sel.diff) {
+    return `
+      ${filterBar}
+      <div class="empty-state">
+        <div class="empty-state-icon">${icon("layers", 18)}</div>
+        <div>当前会话尚无代码 Diff 或终端命令执行记录。</div>
+      </div>
+    `;
+  }
+
+  const parts = [filterBar];
+
+  if (filter === "all" || filter === "diff") {
+    const diffSecKey = `wbdiff:${tid}`;
+    const diffDefault = filter === "diff" || fCount > 0 || Boolean(sel.diff);
+    const diffOpen = isSectionExpanded(state, diffSecKey, diffDefault);
+    const diffBadge =
+      fCount > 0
+        ? `<span class="pill pill-live">+${sel.diffStats?.addedLines || 0}</span><span class="pill pill-danger">-${sel.diffStats?.removedLines || 0}</span>`
+        : `<span class="pill pill-subtle">0 文件</span>`;
+
+    parts.push(`
+      <div class="card ${diffOpen ? "open" : ""}">
+        <button type="button" class="acc-toggle" data-acc-key="${esc(diffSecKey)}" data-acc-default="${diffDefault}">
+          <span class="acc-left">
+            <span class="chev">${icon("chevron", 11)}</span>
+            ${icon("file", 13)}
+            <span>代码 Diff (${fCount} 文件)</span>
+          </span>
+          <span class="acc-right">${diffBadge}</span>
+        </button>
+        ${
+          diffOpen
+            ? `<div class="card-body"><div class="workbench-section">${renderDiffTab(sel)}</div></div>`
+            : ""
+        }
+      </div>
+    `);
+  }
+
+  if (filter === "all" || filter === "commands") {
+    const cmdSecKey = `wbcmd:${tid}`;
+    const cmdDefault = filter === "commands" || cCount > 0;
+    const cmdOpen = isSectionExpanded(state, cmdSecKey, cmdDefault);
+    const cmds = sel.commands || [];
+    const failCount = cmds.filter((c) => c.exitCode !== null && c.exitCode !== 0).length;
+    const runCount = cmds.filter((c) => c.status === "inProgress").length;
+    const cmdBadge =
+      runCount > 0
+        ? `<span class="pill pill-running">运行中 ${runCount}</span>`
+        : failCount > 0
+          ? `<span class="pill pill-danger">失败 ${failCount}</span>`
+          : cCount > 0
+            ? `<span class="pill pill-live">全部通过</span>`
+            : `<span class="pill pill-subtle">0 命令</span>`;
+
+    parts.push(`
+      <div class="card ${cmdOpen ? "open" : ""}">
+        <button type="button" class="acc-toggle" data-acc-key="${esc(cmdSecKey)}" data-acc-default="${cmdDefault}">
+          <span class="acc-left">
+            <span class="chev">${icon("chevron", 11)}</span>
+            ${icon("terminal", 13)}
+            <span>终端命令 (${cCount} 条)</span>
+          </span>
+          <span class="acc-right">${cmdBadge}</span>
+        </button>
+        ${
+          cmdOpen
+            ? `<div class="card-body"><div class="workbench-section">${renderCommandsTab(sel)}</div></div>`
+            : ""
+        }
+      </div>
+    `);
+  }
+
+  return parts.join("");
 }
 
 function renderDiffTab(sel) {
@@ -2468,7 +2818,10 @@ async function pollOnce(manual = false, { force = false } = {}) {
   try {
     const res = await host.callTool("codex_ui_snapshot", {
       threadId: requestedThreadId,
-      includeDiff: state.activeTab === "diff" || state.activeTab === "live",
+      includeDiff:
+        state.activeTab === "diff" ||
+        state.activeTab === "workbench" ||
+        state.activeTab === "live",
       lastDiffHash: cachedHashForThread,
       lastSeq,
       forceRefresh: manual,

@@ -163,4 +163,77 @@ describe("Loopback UI Bridge & Sidecar Proxy (server/ui-bridge.mjs + sidecars/li
 
     fs.rmSync(tmp, { recursive: true, force: true });
   });
+
+  it("P0-4 & P1-2: NEVER replays timed-out write actions on fallback and pins fallback-owned threads across MCP bridge startup", async () => {
+    const tmp = makeTempDir();
+    const bridgesDir = path.join(tmp, "bridges");
+    const htmlPath = path.join(tmp, "monitor.html");
+    fs.writeFileSync(htmlPath, "<html><head></head><body></body></html>", "utf8");
+
+    let fallbackActions = 0;
+    const fallbackMonitors = new Map([["thr_fallback_owned", { threadId: "thr_fallback_owned" }]]);
+    const handlers = createSidecarHandlers({
+      htmlPath,
+      bridgePath: bridgesDir,
+      writeTimeoutMs: 120,
+      createFallbackService: () => ({
+        monitors: fallbackMonitors,
+        requestIndex: new Map([["req_fb_1", "thr_fallback_owned"]]),
+        async getMonitorSnapshot(args) {
+          return {
+            source: "fallback_owner",
+            threads: [{ id: "thr_fallback_owned", supervised: true }],
+            selected: { threadId: args?.threadId || "thr_fallback_owned" },
+          };
+        },
+        async executeUiAction(args) {
+          fallbackActions += 1;
+          return { ok: true, owner: "fallback", action: args.action, threadId: args.threadId };
+        },
+        shutdown() {},
+      }),
+    });
+
+    // Warm up fallback service
+    await handlers.handleSnapshot({ threadId: "thr_fallback_owned" });
+
+    // Start slow MCP bridge inside per-PID bridges directory
+    const slowBridge = new UiBridgeServer(
+      {
+        async getMonitorSnapshot() {
+          return { source: "mcp_slow", threads: [{ id: "thr_mcp_1" }] };
+        },
+        async executeUiAction() {
+          // Simulate a slow write that exceeds Sidecar writeTimeoutMs
+          await new Promise((r) => setTimeout(r, 400));
+          return { ok: true, threadId: "thr_created_slowly" };
+        },
+      },
+      { bridgePath: path.join(bridgesDir, `pid-${process.pid}.json`) },
+    );
+    await slowBridge.start();
+
+    try {
+      // 1. P0-4: Timed-out write to MCP bridge MUST return WRITE_OUTCOME_UNKNOWN and NEVER replay on fallback!
+      const beforeFallbackActions = fallbackActions;
+      const writeRes = await handlers.handleAction({ action: "create_session", cwd: "/tmp" });
+      assert.equal(writeRes.isError, true);
+      assert.equal(writeRes.code, "WRITE_OUTCOME_UNKNOWN");
+      assert.equal(fallbackActions, beforeFallbackActions, "Must NEVER replay timed-out write on fallback!");
+
+      // 2. P1-2: Responding to an approval owned by fallback stays routed to fallback even while MCP bridge is alive!
+      const fbResp = await handlers.handleAction({
+        action: "respond",
+        threadId: "thr_fallback_owned",
+        requestId: "req_fb_1",
+        decision: "accept",
+      });
+      assert.equal(fbResp.actionResult.owner, "fallback");
+      assert.equal(fallbackActions, beforeFallbackActions + 1);
+    } finally {
+      await slowBridge.close();
+      handlers.shutdown();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

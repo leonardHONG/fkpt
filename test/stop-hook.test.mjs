@@ -1,11 +1,17 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, it } from "node:test";
 import {
   buildSessionStartBanner,
   buildSessionStartHookOutput,
   CODEX_LIVE_SIDECAR_LINK,
 } from "../scripts/session-start-hook.mjs";
-import { evaluateStopHookInput } from "../scripts/stop-hook.mjs";
+import {
+  evaluateStopHookInput,
+  readAggregatedRuntimeState,
+} from "../scripts/stop-hook.mjs";
 
 describe("Antigravity Stop Hook (scripts/stop-hook.mjs)", () => {
   const sampleState = {
@@ -118,5 +124,52 @@ describe("Antigravity SessionStart Hook (scripts/session-start-hook.mjs)", () =>
     assert.match(liveBanner, /2 个任务运行中/);
     assert.match(liveBanner, /1 个待审批/);
     assert.equal(/\p{Extended_Pictographic}/u.test(liveBanner), false);
+  });
+
+  it("P1-1: aggregates sessions across multiple alive per-PID runtime files and prunes dead PIDs", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "codex-sup-rt-"));
+    try {
+      const f1 = path.join(tmp, "pid-101.json");
+      const f2 = path.join(tmp, "pid-202.json");
+      const fDead = path.join(tmp, "pid-999999.json");
+      fs.writeFileSync(
+        f1,
+        JSON.stringify({
+          pid: 101,
+          updatedAt: 1000,
+          sessions: [{ threadId: "thr_win_A", turnStatus: "inProgress", pendingCount: 0, updatedAt: 1000 }],
+        }),
+      );
+      fs.writeFileSync(
+        f2,
+        JSON.stringify({
+          pid: 202,
+          updatedAt: 2000,
+          sessions: [{ threadId: "thr_win_B", turnStatus: "inProgress", pendingCount: 1, updatedAt: 2000 }],
+        }),
+      );
+      fs.writeFileSync(
+        fDead,
+        JSON.stringify({
+          pid: 999999,
+          updatedAt: 500,
+          sessions: [{ threadId: "thr_stale", turnStatus: "inProgress", pendingCount: 1, updatedAt: 500 }],
+        }),
+      );
+
+      const agg = readAggregatedRuntimeState({
+        runtimeDir: tmp,
+        legacyFilePath: null,
+        checkPid: (pid) => pid === 101 || pid === 202,
+      });
+      assert.equal(agg.sessions.length, 2);
+      assert.deepEqual(
+        agg.sessions.map((s) => s.threadId).sort(),
+        ["thr_win_A", "thr_win_B"],
+      );
+      assert.equal(fs.existsSync(fDead), false, "Dead PID runtime file should be pruned");
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

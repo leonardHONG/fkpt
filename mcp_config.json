@@ -9,7 +9,7 @@
       "env": {
         "CODEX_SUPERVISOR_TRANSPORT": "daemon",
         "CODEX_SUPERVISOR_MODE": "balanced",
-        "CODEX_SUPERVISOR_HEARTBEAT_SEC": "180",
+        "CODEX_SUPERVISOR_HEARTBEAT_SEC": "120",
         "CODEX_SUPERVISOR_STALL_SEC": "120"
       }
     }

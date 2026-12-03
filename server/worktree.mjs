@@ -14,6 +14,31 @@ async function runGit(args, cwd) {
   return { stdout, stderr };
 }
 
+async function getCurrentBranch(repoRoot) {
+  try {
+    const res = await runGit(["symbolic-ref", "--short", "HEAD"], repoRoot);
+    return res.stdout.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+async function detectInProgressGitOp(repoRoot) {
+  for (const [ref, kind] of [
+    ["MERGE_HEAD", "merge"],
+    ["CHERRY_PICK_HEAD", "cherry-pick"],
+    ["REBASE_HEAD", "rebase"],
+  ]) {
+    try {
+      await runGit(["rev-parse", "-q", "--verify", ref], repoRoot);
+      return { inProgress: true, kind, ref };
+    } catch {
+      // Not present
+    }
+  }
+  return { inProgress: false, kind: null, ref: null };
+}
+
 export function slugifyWorktreeName(rawName) {
   const cleaned = String(rawName || "task")
     .toLowerCase()
@@ -73,6 +98,8 @@ export async function createWorktree({
     );
   }
 
+  const targetBranch = await getCurrentBranch(repoRoot);
+
   await ensureWorktreeExcluded(repoRoot);
 
   const finalSlug = slug
@@ -97,6 +124,7 @@ export async function createWorktree({
     branch,
     baseRef,
     baseSha,
+    targetBranch,
     createdAt: Date.now(),
   };
 }
@@ -143,12 +171,39 @@ export async function mergeWorktree({
   repoRoot,
   worktreePath,
   branch,
+  targetBranch = null,
+  allowBranchMismatch = false,
   commitMessage = null,
   autoCommitDirty = true,
   cleanup = true,
 } = {}) {
   if (!repoRoot || !branch) {
     throw new Error("repoRoot and branch are required to merge a worktree");
+  }
+
+  // P0-3 Guard 1: NEVER run merge or merge --abort if the main repo already has an in-progress git operation!
+  const existingOp = await detectInProgressGitOp(repoRoot);
+  if (existingOp.inProgress) {
+    return {
+      merged: false,
+      preExistingMerge: true,
+      inProgressOp: existingOp.kind,
+      branch,
+      error: `Main repository already has an in-progress git ${existingOp.kind} (${existingOp.ref}). Finish or abort it first; worktree merge refused without altering your repo state.`,
+    };
+  }
+
+  // P0-3 Guard 2: Verify main worktree is still on the expected integration branch
+  const currentBranch = await getCurrentBranch(repoRoot);
+  if (targetBranch && !allowBranchMismatch && currentBranch !== targetBranch) {
+    return {
+      merged: false,
+      branchMismatch: true,
+      expectedBranch: targetBranch,
+      currentBranch,
+      branch,
+      error: `Target branch mismatch: worktree was created from "${targetBranch}", but main checkout is currently on "${currentBranch || "(detached HEAD)"}". Switch back to "${targetBranch}" or pass allowBranchMismatch=true.`,
+    };
   }
 
   let committedDirty = false;
@@ -173,15 +228,37 @@ export async function mergeWorktree({
   }
 
   try {
-    await runGit(["merge", "--no-ff", "-m", commitMessage || `Merge ${branch}`, branch], repoRoot);
+    await runGit(
+      ["merge", "--no-ff", "-m", commitMessage || `Merge ${branch}`, branch],
+      repoRoot,
+    );
   } catch (err) {
-    await runGit(["merge", "--abort"], repoRoot).catch(() => {});
+    // Only abort if THIS merge call actually created MERGE_HEAD; report abort outcome truthfully!
+    const afterOp = await detectInProgressGitOp(repoRoot);
+    let aborted = false;
+    let abortError = null;
+    if (afterOp.inProgress && afterOp.kind === "merge") {
+      try {
+        await runGit(["merge", "--abort"], repoRoot);
+        aborted = true;
+      } catch (abortErr) {
+        aborted = false;
+        abortError = abortErr?.stderr || abortErr?.message || String(abortErr);
+      }
+    }
     return {
       merged: false,
-      conflict: true,
+      conflict: afterOp.inProgress && afterOp.kind === "merge",
+      aborted,
+      abortError,
       committedDirty,
       branch,
-      error: `Merge conflict merging ${branch} into main worktree (${err?.stderr || err?.message}). Merge was aborted safely.`,
+      targetBranch: currentBranch,
+      error: aborted
+        ? `Merge conflict merging ${branch} into ${currentBranch || "HEAD"} (${err?.stderr || err?.message}). Merge was aborted cleanly.`
+        : abortError
+          ? `Merge failed for ${branch} and git merge --abort ALSO failed (${abortError}). Please inspect repository state manually.`
+          : `Merge failed for ${branch} (${err?.stderr || err?.message}).`,
     };
   }
 
@@ -198,6 +275,7 @@ export async function mergeWorktree({
   return {
     merged: true,
     branch,
+    targetBranch: currentBranch,
     committedDirty,
     cleanedUp,
   };

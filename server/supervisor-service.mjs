@@ -4,6 +4,7 @@ import { CodexAppServerClient, probeDaemonInfo } from "./codex-client.mjs";
 import {
   captureWorkspaceSnapshot,
   restoreWorkspaceSnapshot,
+  verifyWorkspaceSnapshot,
 } from "./git-snapshot.mjs";
 import {
   HarnessStore,
@@ -360,7 +361,7 @@ export class SupervisorService {
       Number(
         options.defaultHeartbeatSec ??
           process.env.CODEX_SUPERVISOR_HEARTBEAT_SEC,
-      ) || 180;
+      ) || 120;
     this.defaultStallSec =
       options.defaultStallSec !== undefined
         ? Number(options.defaultStallSec)
@@ -383,6 +384,7 @@ export class SupervisorService {
     this.writerLockedThreads = new Set(); // threadIds known to be locked by another writer (e.g. Codex Desktop)
     this.requestCounter = 1;
     this.requestIndex = new Map(); // requestId -> threadId
+    this.connectionEpoch = 1;
     this.daemonListCacheTtlMs =
       options.daemonListCacheTtlMs !== undefined
         ? Number(options.daemonListCacheTtlMs)
@@ -399,7 +401,11 @@ export class SupervisorService {
         : options.runtimeStatePath ||
           (process.env.CODEX_SUPERVISOR_RUNTIME_STATE
             ? path.resolve(process.env.CODEX_SUPERVISOR_RUNTIME_STATE)
-            : path.join(path.dirname(this.harness.globalPath), "runtime-state.json"));
+            : path.join(
+                path.dirname(this.harness.globalPath),
+                "runtime",
+                `pid-${process.pid}.json`,
+              ));
 
     this._bindClientEvents();
   }
@@ -408,11 +414,24 @@ export class SupervisorService {
     this._daemonListCache.expiresAt = 0;
   }
 
+  _removeOwnRuntimeStateFile() {
+    if (!this.runtimeStatePath) return;
+    try {
+      if (!fs.existsSync(this.runtimeStatePath)) return;
+      const raw = JSON.parse(fs.readFileSync(this.runtimeStatePath, "utf8"));
+      if (raw?.pid === process.pid) {
+        fs.unlinkSync(this.runtimeStatePath);
+      }
+    } catch {
+      // Ignore cleanup failures
+    }
+  }
+
   _persistRuntimeState() {
     if (!this.runtimeStatePath) return;
     try {
       const dir = path.dirname(this.runtimeStatePath);
-      fs.mkdirSync(dir, { recursive: true });
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       const sessions = [...this.monitors.values()].map((m) => ({
         threadId: m.threadId,
         name: m.name || null,
@@ -431,7 +450,10 @@ export class SupervisorService {
         sessions,
       };
       const tmp = `${this.runtimeStatePath}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + "\n", "utf8");
+      fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + "\n", {
+        encoding: "utf8",
+        mode: 0o600,
+      });
       fs.renameSync(tmp, this.runtimeStatePath);
     } catch {
       // Non-fatal: runtime-state persistence must never break MCP operations
@@ -505,21 +527,47 @@ export class SupervisorService {
       snapshot: false,
       _isVerifyRetry: true,
     }).catch((err) => {
-      // Never leave codex_watch hanging if bounce dispatch fails
-      monitor.turnStatus = "completed";
+      // P1-4: surface verification_failed anomaly instead of falsely emitting turn_completed!
+      const errMsg = err?.message || String(err);
+      monitor.turnStatus = "failed";
       monitor.turnCompletedAt = Date.now();
+      monitor.turnError = { message: `Completion Gate retry dispatch failed: ${errMsg}` };
       monitor.recordEvent("completion_gate_bounce_failed", {
-        error: err?.message || String(err),
+        error: errMsg,
+        missingCommands,
       });
-      monitor.pushTrigger("turn_completed", {
-        turnId: monitor.lastCompletedTurnId,
-        status: "completed",
-        completionGateError: err?.message || String(err),
+      monitor.pushTrigger("anomaly", {
+        anomalyType: "verification_failed",
+        missingCommands,
+        error: errMsg,
+        message: `Completion Gate failed to re-dispatch verification (${missingCommands.join(", ")}): ${errMsg}`,
       });
     });
   }
 
+  _createThreadMonitor(config) {
+    return new ThreadMonitor({
+      ...config,
+      onAutoInterrupt: ({ threadId: tid, turnId: activeTid }) =>
+        this._fireAutoInterrupt(tid, activeTid),
+      onHarnessGuardHit: (info) => this._handleHarnessGuardHit(info),
+      onTurnCompleted: (info) => this._handleMonitorTurnCompleted(info),
+      onCompletionGateReject: (info) => this._handleCompletionGateReject(info),
+      onRequestResolved: (reqKey) => {
+        this.requestIndex.delete(reqKey);
+      },
+      onStateChange: () => {
+        this._invalidateDaemonListCache();
+        this._persistRuntimeState();
+      },
+    });
+  }
+
   _bindClientEvents() {
+    this.client.on("connected", () => {
+      this.connectionEpoch += 1;
+    });
+
     this.client.on("notification", ({ method, params }) => {
       const threadId = params?.threadId || params?.thread?.id;
       if (!threadId) return;
@@ -547,12 +595,19 @@ export class SupervisorService {
           });
         }
       } else if (outcome.pendingRequest) {
+        outcome.pendingRequest.connectionEpoch = this.connectionEpoch;
         this.requestIndex.set(requestKey, threadId);
       }
     });
 
     this.client.on("disconnected", (reason) => {
+      this.connectionEpoch += 1;
       for (const monitor of this.monitors.values()) {
+        // P1-6: invalidate stale pending requests belonging to the dropped transport connection
+        const cleared = monitor.invalidateStalePendingRequests(`daemon_disconnected:${reason}`);
+        for (const reqKey of cleared) {
+          this.requestIndex.delete(reqKey);
+        }
         monitor.recordEvent("daemon_disconnected", { reason });
         if (monitor.turnStatus === "inProgress") {
           monitor.pushTrigger("error", {
@@ -624,7 +679,7 @@ export class SupervisorService {
     await this.client.ensureConnected();
 
     const mode = args.mode || this.defaultMode || "balanced";
-    const heartbeatSec = Number(args.heartbeatSec) || this.defaultHeartbeatSec || 180;
+    const heartbeatSec = Number(args.heartbeatSec) || this.defaultHeartbeatSec || 120;
     const stallSec =
       args.stallSec !== undefined ? Number(args.stallSec) : this.defaultStallSec;
     const sandbox = args.sandbox || "workspace-write";
@@ -758,44 +813,59 @@ export class SupervisorService {
     const resolvedCwd = threadResp?.cwd || thread.cwd || cwd;
     const resolvedModel = threadResp?.model || args.model || null;
 
-    const monitor = new ThreadMonitor({
-      threadId,
-      name: finalName,
-      cwd: resolvedCwd,
-      model: resolvedModel,
-      sandbox,
-      mode,
-      heartbeatSec,
-      stallSec,
-      allowedPaths,
-      maxDiffLines: args.maxDiffLines,
-      maxConsecutiveCmdFailures: args.maxConsecutiveCmdFailures,
-      extraDangerousPatterns: args.extraDangerousPatterns,
-      harnessGuards: compiledHarness.runtimeGuards,
-      injectedLessonIds: compiledHarness.selectedLessons.map((l) => l.id),
-      autoInterruptOn: args.autoInterruptOn,
-      askSupervisorEnabled: effectiveAskSupervisor,
-      requirePlanApproval: effectiveRequirePlanApproval,
-      verifyCommands,
-      maxVerifyRetries,
-      structuredDelivery,
-      autoCompact,
-      worktreeInfo,
-      reviewSourceThreadId: args.reviewSourceThreadId || null,
-      onAutoInterrupt: ({ threadId: tid, turnId: activeTid }) => {
-        this._fireAutoInterrupt(tid, activeTid);
-      },
-      onHarnessGuardHit: (info) => this._handleHarnessGuardHit(info),
-      onTurnCompleted: (info) => this._handleMonitorTurnCompleted(info),
-      onCompletionGateReject: (info) => this._handleCompletionGateReject(info),
-      onStateChange: () => {
-        this._invalidateDaemonListCache();
-        this._persistRuntimeState();
-      },
-    });
-    monitor.originator = thread.originator || (attached ? null : "codex-supervisor");
-    monitor.forkedFromId = thread.forkedFromId || null;
-    this.monitors.set(threadId, monitor);
+    // P1-10: Idempotent re-attach — reuse existing monitor in place instead of clobbering snapshots/waiters/pending!
+    let monitor = attached ? this.monitors.get(threadId) : null;
+    if (monitor) {
+      monitor.name = finalName || monitor.name;
+      monitor.cwd = resolvedCwd || monitor.cwd;
+      monitor.model = resolvedModel || monitor.model;
+      monitor.sandbox = sandbox;
+      monitor.mode = mode;
+      monitor.heartbeatSec = heartbeatSec;
+      monitor.stallSec = stallSec;
+      if (Array.isArray(args.allowedPaths)) {
+        monitor.allowedPaths = allowedPaths;
+      }
+      monitor.harnessGuards = compiledHarness.runtimeGuards;
+      monitor.injectedLessonIds = compiledHarness.selectedLessons.map((l) => l.id);
+      if (Array.isArray(args.verifyCommands)) {
+        monitor.setVerifyContract({
+          verifyCommands,
+          maxVerifyRetries,
+          structuredDelivery,
+        });
+      }
+      monitor.autoCompact = autoCompact;
+    } else {
+      monitor = this._createThreadMonitor({
+        threadId,
+        name: finalName,
+        cwd: resolvedCwd,
+        model: resolvedModel,
+        sandbox,
+        mode,
+        heartbeatSec,
+        stallSec,
+        allowedPaths,
+        maxDiffLines: args.maxDiffLines,
+        maxConsecutiveCmdFailures: args.maxConsecutiveCmdFailures,
+        extraDangerousPatterns: args.extraDangerousPatterns,
+        harnessGuards: compiledHarness.runtimeGuards,
+        injectedLessonIds: compiledHarness.selectedLessons.map((l) => l.id),
+        autoInterruptOn: args.autoInterruptOn,
+        askSupervisorEnabled: effectiveAskSupervisor,
+        requirePlanApproval: effectiveRequirePlanApproval,
+        verifyCommands,
+        maxVerifyRetries,
+        structuredDelivery,
+        autoCompact,
+        worktreeInfo,
+        reviewSourceThreadId: args.reviewSourceThreadId || null,
+      });
+      monitor.originator = thread.originator || (attached ? null : "codex-supervisor");
+      monitor.forkedFromId = thread.forkedFromId || null;
+      this.monitors.set(threadId, monitor);
+    }
     this.writerLockedThreads.delete(threadId);
     this._invalidateDaemonListCache();
     this._persistRuntimeState();
@@ -966,6 +1036,10 @@ export class SupervisorService {
       monitor.turnStartedAt = Date.now();
     }
 
+    if (!isVerifyRetry) {
+      monitor.recordUserMessage(String(prompt), turnId);
+    }
+
     monitor.recordEvent(isVerifyRetry ? "completion_gate_bounced" : "dispatched", {
       turnId,
       promptPreview: String(prompt).slice(0, 200),
@@ -1017,17 +1091,9 @@ export class SupervisorService {
       }
 
       const monitors = uniqueIds.map((id) => this._getMonitorOrThrow(id));
-      const wakeSet =
-        Array.isArray(wakeOn) && wakeOn.length > 0 ? new Set(wakeOn) : null;
 
-      // Check for any immediately actionable monitor before setting up parallel waiters
-      const readyMonitor = monitors.find((m) => {
-        if (m.pendingRequests.size > 0) return true;
-        if (m.unackedTriggers.some((t) => !wakeSet || wakeSet.has(t.reason))) {
-          return true;
-        }
-        return false;
-      });
+      // P1-7: Share exact wakeOn matching across pendingRequests & triggers with single-thread watch()!
+      const readyMonitor = monitors.find((m) => m.hasReadyWake(wakeOn));
 
       let winnerDigest;
       if (readyMonitor) {
@@ -1082,10 +1148,14 @@ export class SupervisorService {
         }
       }
     }
-    this.client
+    return this.client
       .request("turn/interrupt", { threadId, turnId })
+      .then(() => {
+        monitor?.confirmAutoInterrupt(turnId, true);
+      })
       .catch(() => {
-        // Ignore if turn already finished before interrupt arrived
+        // Clear in-flight lock so Watchdog stays armed if turn/interrupt failed transiently
+        monitor?.confirmAutoInterrupt(turnId, false);
       });
   }
 
@@ -1185,7 +1255,16 @@ export class SupervisorService {
         threadId,
         turnId: targetTurnId,
       });
-      await endPromise;
+      const stoppedConfirmed = await endPromise;
+      if (!stoppedConfirmed) {
+        monitor.recordEvent("interrupt_wait_timed_out", {
+          turnId: targetTurnId,
+          context: "steer",
+        });
+        throw new Error(
+          `Timed out waiting for turn ${targetTurnId} to stop after turn/interrupt; refusing to dispatch concurrent steer.`,
+        );
+      }
     }
 
     monitor.recordEvent("supervisor_steered", {
@@ -1260,15 +1339,28 @@ export class SupervisorService {
     });
 
     // Wait specifically for targetTurnId to terminate so follow-up dispatch doesn't race
-    await endPromise;
+    const stoppedConfirmed = await endPromise;
+    if (!stoppedConfirmed) {
+      monitor.recordEvent("interrupt_wait_timed_out", {
+        turnId: targetTurnId,
+        context: "interrupt",
+      });
+    }
 
     const result = {
       threadId,
       interruptedTurnId: targetTurnId,
+      stoppedConfirmed,
+      interruptTimedOut: !stoppedConfirmed,
       turnStatus: monitor.turnStatus,
     };
 
     if (followUpPrompt && String(followUpPrompt).trim()) {
+      if (!stoppedConfirmed) {
+        throw new Error(
+          `turn/interrupt was sent for ${targetTurnId}, but stop confirmation timed out; followUpPrompt was NOT dispatched to prevent concurrent turn conflict.`,
+        );
+      }
       result.followUp = await this.dispatch({
         threadId,
         prompt: followUpPrompt,
@@ -1325,13 +1417,25 @@ export class SupervisorService {
     }
 
     const monitor = this._getMonitorOrThrow(threadId);
-    const pending = monitor.consumePendingRequest(requestId);
-    this.requestIndex.delete(requestId);
+    // P1-6: Peek BEFORE consuming so validation errors or transport failures NEVER strand/lose the pending request!
+    const pending = monitor.pendingRequests.get(requestId);
     if (!pending) {
+      this.requestIndex.delete(requestId);
       throw new Error(`Request "${requestId}" is no longer pending on thread ${threadId}.`);
+    }
+    if (
+      pending.connectionEpoch != null &&
+      pending.connectionEpoch !== this.connectionEpoch
+    ) {
+      monitor.consumePendingRequest(requestId);
+      this.requestIndex.delete(requestId);
+      throw new Error(
+        `Request "${requestId}" belongs to a stale daemon connection (epoch ${pending.connectionEpoch} != ${this.connectionEpoch}) and can no longer be answered.`,
+      );
     }
 
     let responsePayload;
+    let planAccepted = false;
 
     if (
       pending.kind === "command_approval" ||
@@ -1345,19 +1449,22 @@ export class SupervisorService {
         );
       }
       responsePayload = { decision };
-      this.client.respondServerRequest(pending.rpcId, responsePayload);
     } else if (pending.kind === "permissions_approval") {
       const allow = args.decision === "accept" || args.decision === "acceptForSession";
       responsePayload = {
         permissions: allow ? pending.details?.permissions || {} : {},
         scope: args.decision === "acceptForSession" ? "session" : "turn",
       };
-      this.client.respondServerRequest(pending.rpcId, responsePayload);
     } else if (pending.kind === "plan_approval") {
-      if (monitor.plan) {
-        monitor.plan.awaitingApproval = false;
+      // P1-3: Require explicit accept / decline / cancel decision — NEVER silently approve omitted decision!
+      const validPlanDecisions = ["accept", "decline", "cancel"];
+      if (!args.decision || !validPlanDecisions.includes(args.decision)) {
+        throw new Error(
+          `plan_approval requires an explicit decision (${validPlanDecisions.join(", ")}). Got: ${args.decision ?? "(omitted)"}`,
+        );
       }
       const rejected = args.decision === "decline" || args.decision === "cancel";
+      planAccepted = !rejected;
       const note =
         args.reply !== undefined && String(args.reply).trim()
           ? String(args.reply).trim()
@@ -1373,7 +1480,6 @@ export class SupervisorService {
         success: !rejected,
         contentItems: [{ type: "inputText", text }],
       };
-      this.client.respondServerRequest(pending.rpcId, responsePayload);
     } else if (
       pending.kind === "ask_supervisor" ||
       pending.kind === "dynamic_tool"
@@ -1388,7 +1494,6 @@ export class SupervisorService {
         success: args.success ?? true,
         contentItems: [{ type: "inputText", text: replyText }],
       };
-      this.client.respondServerRequest(pending.rpcId, responsePayload);
     } else if (pending.kind === "user_input") {
       const questions = pending.details?.questions || [];
       const answersMap = {};
@@ -1405,10 +1510,22 @@ export class SupervisorService {
         }
       }
       responsePayload = { answers: answersMap };
-      this.client.respondServerRequest(pending.rpcId, responsePayload);
     } else {
       responsePayload = args.rawResponse ?? { ok: true };
-      this.client.respondServerRequest(pending.rpcId, responsePayload);
+    }
+
+    // Send response to live transport FIRST; consume pending request ONLY after send succeeds!
+    this.client.respondServerRequest(pending.rpcId, responsePayload);
+    monitor.consumePendingRequest(requestId);
+    this.requestIndex.delete(requestId);
+
+    if (pending.kind === "plan_approval") {
+      if (monitor.plan) {
+        monitor.plan.awaitingApproval = false;
+      }
+      if (planAccepted) {
+        monitor.markPlanApproved(pending.turnId || monitor.activeTurnId);
+      }
     }
 
     monitor.recordEvent("supervisor_responded", {
@@ -1484,7 +1601,15 @@ export class SupervisorService {
     const monitor = this._getMonitorOrThrow(threadId);
 
     if (monitor.turnStatus === "inProgress" && monitor.activeTurnId) {
-      await this.interrupt({ threadId, turnId: monitor.activeTurnId });
+      const stopRes = await this.interrupt({
+        threadId,
+        turnId: monitor.activeTurnId,
+      });
+      if (!stopRes.stoppedConfirmed) {
+        throw new Error(
+          `Refusing to revert thread ${threadId}: turn ${monitor.activeTurnId} did not confirm stop before timeout.`,
+        );
+      }
     }
 
     if (fork) {
@@ -1509,37 +1634,61 @@ export class SupervisorService {
       );
     }
 
+    // P0-1: Validate exact target turn snapshot & git tree BEFORE mutating conversation or disk!
+    // NEVER substitute another turn's snapshot!
+    let verifiedSnapshot = null;
+    if (restoreFiles) {
+      const exactSnap = monitor.turnSnapshots.get(targetBeforeTurnId) || null;
+      const check = await verifyWorkspaceSnapshot(exactSnap);
+      if (!check.valid) {
+        throw new Error(
+          `Cannot perform atomic file rollback for turn ${targetBeforeTurnId}: exact pre-turn git snapshot is missing or expired (${check.reason}). Neither conversation nor files were modified; pass restoreFiles=false to revert conversation history only.`,
+        );
+      }
+      verifiedSnapshot = exactSnap;
+    }
+
     const revertResp = await this.client.request("thread/revert", {
       threadId,
       beforeTurnId: targetBeforeTurnId,
     });
 
     let filesRestored = null;
-    if (restoreFiles) {
-      const snap =
-        monitor.turnSnapshots.get(targetBeforeTurnId) ||
-        [...monitor.turnSnapshots.values()].pop() ||
-        null;
-      if (!snap?.available) {
+    let partialFailure = false;
+    if (restoreFiles && verifiedSnapshot) {
+      const isolatedWorktree = Boolean(
+        monitor.worktreeInfo && !monitor.worktreeInfo.cleanedUp,
+      );
+      try {
+        // P0-2: Only full-repo restore inside an isolated worktree (or explicit opt-in);
+        // shared checkouts use scoped task-write-set restoration so sibling windows' files are never clobbered.
+        filesRestored = await restoreWorkspaceSnapshot(verifiedSnapshot, {
+          isolatedWorktree,
+          touchedPaths: monitor.getTouchedFilesForTurn(targetBeforeTurnId),
+          allowSharedCheckoutRestore: Boolean(args.allowSharedCheckoutRestore),
+        });
+        if (filesRestored.restored) {
+          monitor.diffText = "";
+          monitor.diffHash = "";
+          monitor.diffStats = {
+            files: [],
+            addedLines: 0,
+            removedLines: 0,
+            totalChangedLines: 0,
+          };
+          monitor.recordEvent("workspace_snapshot_restored", {
+            turnId: targetBeforeTurnId,
+            mode: filesRestored.mode,
+            treeSha: verifiedSnapshot.treeSha.slice(0, 10),
+            removedNewFiles: filesRestored.removedNewFiles.length,
+          });
+        }
+      } catch (err) {
+        partialFailure = true;
         filesRestored = {
           restored: false,
-          reason: `No pre-turn git snapshot recorded for turn ${targetBeforeTurnId}. Conversation was reverted, but disk files were left untouched.`,
+          error: err?.message || String(err),
         };
-      } else {
-        filesRestored = await restoreWorkspaceSnapshot(snap);
-        monitor.diffText = "";
-        monitor.diffHash = "";
-        monitor.diffStats = {
-          files: [],
-          addedLines: 0,
-          removedLines: 0,
-          totalChangedLines: 0,
-        };
-        monitor.recordEvent("workspace_snapshot_restored", {
-          turnId: targetBeforeTurnId,
-          treeSha: snap.treeSha.slice(0, 10),
-          removedNewFiles: filesRestored.removedNewFiles.length,
-        });
       }
     }
 
@@ -1548,6 +1697,7 @@ export class SupervisorService {
     monitor.recordEvent("supervisor_reverted", {
       beforeTurnId: targetBeforeTurnId,
       restoreFiles: Boolean(restoreFiles),
+      partialFailure,
     });
     monitor.recordFailureSignal("supervisor_reverted", {
       beforeTurnId: targetBeforeTurnId,
@@ -1559,12 +1709,18 @@ export class SupervisorService {
     return {
       threadId,
       revertedBeforeTurnId: targetBeforeTurnId,
+      threadReverted: true,
+      partialFailure,
       result: revertResp,
       filesRestored,
       warning: restoreFiles
-        ? filesRestored?.restored
-          ? "Atomic rollback complete: both conversation history and local workspace files were restored to pre-turn state."
-          : filesRestored?.reason
+        ? partialFailure
+          ? `Partial rollback: conversation history was reverted, but disk file restore failed (${filesRestored?.error}).`
+          : filesRestored?.restored
+            ? filesRestored.mode === "scoped"
+              ? "Scoped atomic rollback complete: conversation history and this turn's modified files were restored while preserving sibling workspace files."
+              : "Atomic rollback complete: both conversation history and isolated worktree files were restored to pre-turn state."
+            : filesRestored?.reason
         : "thread/revert rolled back Codex conversation history only — pass restoreFiles=true to also restore local workspace files from the pre-turn git snapshot.",
     };
   }
@@ -1584,19 +1740,53 @@ export class SupervisorService {
     const archiveOld = Boolean(args.archiveOld);
 
     if (oldMonitor.turnStatus === "inProgress" && oldMonitor.activeTurnId) {
-      await this.interrupt({ threadId, turnId: oldMonitor.activeTurnId });
+      const stopRes = await this.interrupt({
+        threadId,
+        turnId: oldMonitor.activeTurnId,
+      });
+      if (!stopRes.stoppedConfirmed) {
+        throw new Error(
+          `Refusing to hand off thread ${threadId}: active turn ${oldMonitor.activeTurnId} did not confirm stop before timeout.`,
+        );
+      }
     }
 
-    // 1. Atomic disk rollback to session base snapshot (or earliest turn snapshot)
+    // 1. P0-1 + P0-2: Validate exact target snapshot BEFORE modifying workspace or closing thread!
     let filesRestored = null;
     if (restoreFiles) {
-      const snap =
-        (args.beforeTurnId && oldMonitor.turnSnapshots.get(args.beforeTurnId)) ||
-        oldMonitor.sessionBaseSnapshot ||
-        oldMonitor.turnSnapshots.values().next().value ||
-        null;
+      let snap = null;
+      if (args.beforeTurnId) {
+        snap = oldMonitor.turnSnapshots.get(args.beforeTurnId) || null;
+        const check = await verifyWorkspaceSnapshot(snap);
+        if (!check.valid) {
+          throw new Error(
+            `Cannot handoff with restoreFiles=true for explicit beforeTurnId=${args.beforeTurnId}: exact pre-turn git snapshot not available (${check.reason}).`,
+          );
+        }
+      } else {
+        snap =
+          oldMonitor.sessionBaseSnapshot ||
+          oldMonitor.turnSnapshots.values().next().value ||
+          null;
+      }
+
       if (snap?.available) {
-        filesRestored = await restoreWorkspaceSnapshot(snap);
+        const check = await verifyWorkspaceSnapshot(snap);
+        if (check.valid) {
+          const isolatedWorktree = Boolean(
+            oldMonitor.worktreeInfo && !oldMonitor.worktreeInfo.cleanedUp,
+          );
+          filesRestored = await restoreWorkspaceSnapshot(snap, {
+            isolatedWorktree,
+            touchedPaths: oldMonitor.getTouchedFilesForTurn(args.beforeTurnId || null),
+            allowSharedCheckoutRestore: Boolean(args.allowSharedCheckoutRestore),
+          });
+        } else {
+          filesRestored = {
+            restored: false,
+            reason: check.reason,
+          };
+        }
       } else {
         filesRestored = {
           restored: false,
@@ -2043,6 +2233,8 @@ export class SupervisorService {
         repoRoot: wt.repoRoot,
         worktreePath: wt.worktreePath,
         branch: wt.branch,
+        targetBranch: wt.targetBranch || null,
+        allowBranchMismatch: Boolean(args.allowBranchMismatch),
         commitMessage: args.commitMessage || null,
         autoCommitDirty: args.autoCommitDirty ?? true,
         cleanup: args.cleanup ?? true,
@@ -2357,7 +2549,7 @@ export class SupervisorService {
       Number(args.heartbeatSec) ||
       existingMonitor?.heartbeatSec ||
       this.defaultHeartbeatSec ||
-      180;
+      120;
     const stallSec =
       args.stallSec !== undefined
         ? Number(args.stallSec)
@@ -2450,7 +2642,8 @@ export class SupervisorService {
     const resolvedCwd = forkResp?.cwd || forkedThread.cwd || cwd;
     const resolvedModel = forkResp?.model || model || null;
 
-    const monitor = new ThreadMonitor({
+    // P1-10: Share unified _createThreadMonitor factory with startSession (wiring onCompletionGateReject + onRequestResolved!)
+    const monitor = this._createThreadMonitor({
       threadId: forkedId,
       name: resolvedName || forkedThread.name || null,
       cwd: resolvedCwd,
@@ -2469,16 +2662,12 @@ export class SupervisorService {
         args.autoInterruptOn ??
         (existingMonitor ? [...existingMonitor.autoInterruptOn] : undefined),
       askSupervisorEnabled: effectiveAskSupervisor,
+      verifyCommands: existingMonitor ? [...existingMonitor.verifyCommands] : [],
+      maxVerifyRetries: existingMonitor?.maxVerifyRetries ?? 2,
+      structuredDelivery: Boolean(
+        args.structuredDelivery ?? existingMonitor?.structuredDelivery,
+      ),
       autoCompact: Boolean(args.autoCompact ?? existingMonitor?.autoCompact),
-      onAutoInterrupt: ({ threadId: tid, turnId: activeTid }) => {
-        this._fireAutoInterrupt(tid, activeTid);
-      },
-      onHarnessGuardHit: (info) => this._handleHarnessGuardHit(info),
-      onTurnCompleted: (info) => this._handleMonitorTurnCompleted(info),
-      onStateChange: () => {
-        this._invalidateDaemonListCache();
-        this._persistRuntimeState();
-      },
     });
     monitor.originator = forkedThread.originator || "codex-supervisor";
     monitor.forkedFromId = forkedThread.forkedFromId || sourceThreadId;
@@ -2874,15 +3063,24 @@ export class SupervisorService {
         text: String(r.text || "").slice(-1500),
       })),
       streamingAgentMessage: m.currentAgentMessage
-        ? m.currentAgentMessage.slice(-6000)
+        ? m.currentAgentMessage.slice(-32000)
         : "",
-      agentMessages: m.agentMessages.slice(-8).map((msg) => ({
+      agentMessages: m.agentMessages.slice(-40).map((msg) => ({
         itemId: msg.itemId,
         phase: msg.phase,
+        turnId: msg.turnId || null,
         ts: msg.ts,
-        text: String(msg.text || "").slice(-4000),
+        text: String(msg.text || "").slice(0, 32000),
       })),
-      commands: m.commands.slice(-20).map((c) => ({
+      conversationMessages: (m.conversationMessages || []).slice(-60).map((msg) => ({
+        id: msg.id,
+        role: msg.role,
+        phase: msg.phase || null,
+        turnId: msg.turnId || null,
+        ts: msg.ts,
+        text: String(msg.text || "").slice(0, 32000),
+      })),
+      commands: m.commands.slice(-40).map((c) => ({
         itemId: c.itemId,
         command: normalizeCommandSignature(c.command),
         cwd: c.cwd,
@@ -2895,11 +3093,15 @@ export class SupervisorService {
       })),
       diffStats: m.diffStats,
       diffHash,
+      diffIncluded: Boolean(includeDiff),
       diffUnchanged,
-      diff:
-        includeDiff && !diffUnchanged
-          ? String(m.diffText || "").slice(0, 40000)
-          : "",
+      // P1-12: Return null when diff body was NOT requested (includeDiff: false)
+      // so the frontend NEVER overwrites cached diff text with ""!
+      diff: includeDiff
+        ? diffUnchanged
+          ? ""
+          : String(m.diffText || "").slice(0, 40000)
+        : null,
       events: m.events.slice(-40),
       turnError: m.turnError,
     };
@@ -2917,7 +3119,7 @@ export class SupervisorService {
       this.client
         .request("thread/turns/list", {
           threadId,
-          limit: 4,
+          limit: 12,
           itemsView: "full",
           sortDirection: "desc",
         })
@@ -2926,12 +3128,13 @@ export class SupervisorService {
 
     const t = readRes?.thread || {};
     const turnsDesc = Array.isArray(turnsRes?.data) ? turnsRes.data : [];
-    const turns = [...turnsDesc].reverse(); // oldest -> newest of recent 4 turns
+    const turns = [...turnsDesc].reverse(); // oldest -> newest of recent 12 turns
     const latestTurn = turns[turns.length - 1] || null;
 
     const commands = [];
     const reasoningSummaries = [];
     const agentMessages = [];
+    const conversationMessages = [];
     let plan = null;
     let activeItem = null;
     const diffChunks = [];
@@ -2979,12 +3182,39 @@ export class SupervisorService {
             completedSteps: 0,
             totalSteps: 0,
           };
+        } else if (item.type === "userMessage") {
+          const rawText = Array.isArray(item.content)
+            ? item.content
+                .filter((c) => c?.type === "text" && c.text)
+                .map((c) => c.text)
+                .join("\n")
+            : String(item.text || "");
+          if (rawText.trim()) {
+            conversationMessages.push({
+              id: item.id || `u_${turn?.id || conversationMessages.length}`,
+              role: "user",
+              phase: "user",
+              turnId: turn?.id || null,
+              ts: turn?.startedAt ? turn.startedAt * 1000 : null,
+              text: rawText.trim().slice(0, 16000),
+            });
+          }
         } else if (item.type === "agentMessage" && item.text) {
+          const cleanText = String(item.text).trim().slice(0, 32000);
           agentMessages.push({
             itemId: item.id,
             phase: item.phase || null,
-            ts: null,
-            text: String(item.text).trim().slice(-4000),
+            turnId: turn?.id || null,
+            ts: turn?.completedAt ? turn.completedAt * 1000 : null,
+            text: cleanText,
+          });
+          conversationMessages.push({
+            id: item.id || `a_${turn?.id || conversationMessages.length}`,
+            role: "assistant",
+            phase: item.phase || null,
+            turnId: turn?.id || null,
+            ts: turn?.completedAt ? turn.completedAt * 1000 : null,
+            text: cleanText,
           });
         } else if (item.type === "fileChange" && Array.isArray(item.changes)) {
           for (const ch of item.changes) {
@@ -3062,8 +3292,9 @@ export class SupervisorService {
       streamingReasoning: "",
       reasoningSummaries: reasoningSummaries.slice(-5),
       streamingAgentMessage: "",
-      agentMessages: agentMessages.slice(-8),
-      commands: commands.slice(-20),
+      agentMessages: agentMessages.slice(-40),
+      conversationMessages: conversationMessages.slice(-60),
+      commands: commands.slice(-40),
       diffStats: {
         files: mergedFiles,
         addedLines: parsedStats.addedLines,
@@ -3071,8 +3302,9 @@ export class SupervisorService {
         totalChangedLines: parsedStats.totalChangedLines,
       },
       diffHash,
+      diffIncluded: Boolean(includeDiff),
       diffUnchanged,
-      diff: includeDiff && !diffUnchanged ? combinedDiff : "",
+      diff: includeDiff ? (diffUnchanged ? "" : combinedDiff) : null,
       events: [],
       turnError: latestTurn?.error || null,
     };
@@ -3406,7 +3638,8 @@ export class SupervisorService {
 
   shutdown() {
     this.monitors.clear();
-    this._persistRuntimeState();
+    this.requestIndex.clear();
+    this._removeOwnRuntimeStateFile();
     this.client.close();
   }
 }

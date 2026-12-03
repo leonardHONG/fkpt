@@ -10,7 +10,9 @@ import {
   analyzeDiffCodeSmells,
   classifyCommandRisk,
   classifyFileChangeRisk,
+  isPathAllowed,
   parseUnifiedDiffStats,
+  ThreadMonitor,
 } from "../server/watchdog.mjs";
 
 class MockCodexClient extends EventEmitter {
@@ -1284,9 +1286,23 @@ describe("SupervisorService end-to-end state machine", () => {
       assert.equal(client.serverResponses[1].result.success, true);
       assert.equal(svc.monitors.get(sess.threadId).plan.awaitingApproval, false);
 
-      // 4. Simulate Codex corrupting workspace & creating junk file, then getting stuck -> Clean Handoff!
+      // 4. Simulate Codex corrupting workspace & creating junk file, PLUS a sibling window creating an unrelated file!
       fs.writeFileSync(path.join(tmpRepo, "app.js"), "BROKEN CODE\n", "utf8");
       fs.writeFileSync(path.join(tmpRepo, "junk-temp.js"), "junk\n", "utf8");
+      fs.writeFileSync(path.join(tmpRepo, "sibling-window.js"), "export const sibling = true;\n", "utf8");
+      client.emit("notification", {
+        method: "item/completed",
+        params: {
+          threadId: sess.threadId,
+          turnId: "turn_p_1",
+          item: {
+            id: "fc_p_1",
+            type: "fileChange",
+            status: "completed",
+            changes: [{ path: "app.js" }, { path: "junk-temp.js" }],
+          },
+        },
+      });
       const oldMon = svc.monitors.get(sess.threadId);
       oldMon.recordFailureSignal("loop_detected", { command: "npm test", message: "Looped 3x" });
       oldMon.recordFailureSignal("supervisor_steered", { message: "Do not rewrite token parser" });
@@ -1308,14 +1324,19 @@ describe("SupervisorService end-to-end state machine", () => {
       assert.equal(handoff.oldThreadId, sess.threadId);
       assert.equal(handoff.newThreadId, "thr_p_2");
       assert.equal(handoff.filesRestored.restored, true);
+      assert.equal(handoff.filesRestored.mode, "scoped");
       assert.equal(handoff.recordedLessonsCount, 2);
       assert.equal(svc.monitors.has(sess.threadId), false, "Old polluted thread must be detached");
       assert.equal(svc.monitors.has("thr_p_2"), true, "New clean thread must be supervised");
 
-      // Workspace atomically restored to pre-attempt state, junk removed, .env untouched!
+      // Workspace atomically restored for Codex's touched files, junk removed, .env & sibling window file untouched!
       assert.equal(fs.readFileSync(path.join(tmpRepo, "app.js"), "utf8"), "export const auth = 'v1';\n");
       assert.equal(fs.existsSync(path.join(tmpRepo, "junk-temp.js")), false);
       assert.equal(fs.readFileSync(path.join(tmpRepo, ".env"), "utf8"), "API_KEY=keep\n");
+      assert.equal(
+        fs.readFileSync(path.join(tmpRepo, "sibling-window.js"), "utf8"),
+        "export const sibling = true;\n",
+      );
 
       // New worker inherited requirePlanApproval + verifyCommands + structuredDelivery + pitfall brief
       const newMon = svc.monitors.get("thr_p_2");
@@ -1373,5 +1394,375 @@ describe("SupervisorService end-to-end state machine", () => {
     } finally {
       fs.rmSync(tmpRepo, { recursive: true, force: true });
     }
+  });
+});
+
+describe("P0 & P1 architecture regression suite", () => {
+  it("P0-1: revert(restoreFiles=true) fails BEFORE thread/revert when exact turn snapshot is missing", async () => {
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "codex-p0-1-"));
+    execFileSync("git", ["init", "-q"], { cwd: tmpRepo });
+    execFileSync("git", ["config", "user.name", "Test Bot"], { cwd: tmpRepo });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: tmpRepo });
+    fs.writeFileSync(path.join(tmpRepo, "index.js"), "export const v = 1;\n", "utf8");
+    execFileSync("git", ["add", "."], { cwd: tmpRepo });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: tmpRepo });
+
+    try {
+      const client = new MockCodexClient();
+      let seq = 1;
+      client.rpcHandlers.set("turn/start", () => ({
+        turn: { id: `turn_${seq++}`, status: "inProgress" },
+      }));
+      const svc = new SupervisorService({ client, runtimeStatePath: null });
+      const sess = await svc.startSession({ cwd: tmpRepo });
+
+      await svc.dispatch({ threadId: sess.threadId, prompt: "first" });
+      client.emit("notification", {
+        method: "turn/completed",
+        params: { threadId: sess.threadId, turn: { id: "turn_1", status: "completed", items: [] } },
+      });
+
+      // Dispatch turn_2 with snapshot disabled so turn_1 exists in Map, but turn_2 does NOT
+      await svc.dispatch({ threadId: sess.threadId, prompt: "second", snapshot: false });
+      client.emit("notification", {
+        method: "turn/completed",
+        params: { threadId: sess.threadId, turn: { id: "turn_2", status: "completed", items: [] } },
+      });
+
+      const mon = svc.monitors.get(sess.threadId);
+      assert.equal(mon.turnSnapshots.has("turn_1"), true);
+      assert.equal(mon.turnSnapshots.has("turn_2"), false);
+
+      await assert.rejects(
+        () => svc.revert({ threadId: sess.threadId, beforeTurnId: "turn_2", restoreFiles: true }),
+        /exact pre-turn git snapshot is missing or expired/,
+      );
+      // Must NEVER have invoked thread/revert!
+      assert.equal(
+        client.requests.some((r) => r.method === "thread/revert"),
+        false,
+        "thread/revert must NOT be called when exact snapshot verification fails",
+      );
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
+
+  it("P1-3: Phase Gate blocks file & mutating command approvals before plan approval and requires explicit plan decision", async () => {
+    const client = new MockCodexClient();
+    const svc = new SupervisorService({ client, defaultMode: "autonomous", runtimeStatePath: null });
+    const sess = await svc.startSession({
+      cwd: "/repo",
+      requirePlanApproval: true,
+    });
+    await svc.dispatch({ threadId: sess.threadId, prompt: "refactor auth" });
+
+    // Before plan is approved, even autonomous mode must NOT auto-approve file changes or mutating commands
+    client.emit("serverRequest", {
+      id: 301,
+      method: "item/fileChange/requestApproval",
+      params: { threadId: sess.threadId, turnId: "turn_1", itemId: "fc_1", reason: "edit src/auth.js" },
+    });
+    assert.equal(client.serverResponses.length, 0, "fileChange must be held while plan is unapproved");
+
+    client.emit("serverRequest", {
+      id: 302,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: sess.threadId, turnId: "turn_1", itemId: "cmd_1", command: "npm install foo", cwd: "/repo" },
+    });
+    assert.equal(client.serverResponses.length, 0, "mutating command must be held while plan is unapproved");
+
+    // Read-only inspection command is still allowed so Codex can explore before submitting a plan
+    client.emit("serverRequest", {
+      id: 303,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: sess.threadId, turnId: "turn_1", itemId: "cmd_ro", command: "git status", cwd: "/repo" },
+    });
+    assert.equal(client.serverResponses.length, 1);
+    assert.equal(client.serverResponses[0].id, 303);
+
+    // Submit plan -> omitting decision must throw and NOT consume the pending request
+    client.emit("serverRequest", {
+      id: 304,
+      method: "item/tool/call",
+      params: {
+        threadId: sess.threadId,
+        turnId: "turn_1",
+        callId: "call_plan",
+        tool: "submit_plan",
+        arguments: { summary: "Plan", steps: ["Step 1"] },
+      },
+    });
+    const planPending = [...svc.monitors.get(sess.threadId).pendingRequests.values()].find(
+      (p) => p.rpcId === 304,
+    );
+    assert.ok(planPending?.requestId);
+    const planReqId = planPending.requestId;
+    await assert.rejects(
+      () => svc.respond({ requestId: planReqId, reply: "hmm" }),
+      /requires an explicit decision/,
+    );
+    assert.equal(svc.monitors.get(sess.threadId).pendingRequests.has(planReqId), true);
+
+    await svc.respond({ requestId: planReqId, decision: "accept", reply: "Approved" });
+    assert.equal(svc.monitors.get(sess.threadId).planApprovedForTurnId, "turn_1");
+    assert.equal(svc.monitors.get(sess.threadId).plan.awaitingApproval, false);
+    assert.equal(svc.monitors.get(sess.threadId).isPlanGateBlocking(), false);
+  });
+
+  it("P1-4: Completion Gate overwrites prior pass on subsequent failure, rejects substring spoofing, and alerts on bounce failure", async () => {
+    const client = new MockCodexClient();
+    const svc = new SupervisorService({ client, runtimeStatePath: null });
+    const sess = await svc.startSession({
+      cwd: "/repo",
+      verifyCommands: ["npm test"],
+      maxCompletionGateRetries: 2,
+    });
+    await svc.dispatch({ threadId: sess.threadId, prompt: "fix bug" });
+
+    // Spoofed echo containing "npm test" must NOT satisfy verification
+    client.emit("notification", {
+      method: "item/completed",
+      params: {
+        threadId: sess.threadId,
+        turnId: "turn_1",
+        item: { id: "c1", type: "commandExecution", command: 'echo "npm test"', cwd: "/repo", status: "completed", exitCode: 0 },
+      },
+    });
+    const mon = svc.monitors.get(sess.threadId);
+    assert.equal(mon.getCompletionGateStatus().passed, false);
+
+    // Real npm test passes first...
+    client.emit("notification", {
+      method: "item/completed",
+      params: {
+        threadId: sess.threadId,
+        turnId: "turn_1",
+        item: { id: "c2", type: "commandExecution", command: "npm test", cwd: "/repo", status: "completed", exitCode: 0 },
+      },
+    });
+    assert.equal(mon.getCompletionGateStatus().passed, true);
+
+    // ...then a subsequent edit breaks it and npm test exits 1 -> passed MUST flip back to false!
+    client.emit("notification", {
+      method: "item/completed",
+      params: {
+        threadId: sess.threadId,
+        turnId: "turn_1",
+        item: { id: "c3", type: "commandExecution", command: "npm test", cwd: "/repo", status: "completed", exitCode: 1 },
+      },
+    });
+    const gate = mon.getCompletionGateStatus();
+    assert.equal(gate.passed, false);
+    assert.deepEqual(gate.missingCommands, ["npm test"]);
+
+    // If bounce dispatch fails, supervisor must wake with anomaly (verification_failed), NOT turn_completed!
+    client.rpcHandlers.set("turn/start", () => {
+      throw new Error("RPC backend offline");
+    });
+    const watchP = svc.watch({ threadId: sess.threadId, waitSeconds: 2 });
+    client.emit("notification", {
+      method: "turn/completed",
+      params: { threadId: sess.threadId, turn: { id: "turn_1", status: "completed", items: [] } },
+    });
+    const digest = await watchP;
+    assert.equal(digest.wakeReason, "anomaly");
+    assert.equal(digest.anomalies.some((a) => a.anomalyType === "verification_failed"), true);
+  });
+
+  it("P1-5: auto-interrupt resets in-flight state on RPC failure and interrupt refuses follow-up on timeout", async () => {
+    const client = new MockCodexClient();
+    client.rpcHandlers.set("turn/interrupt", () => {
+      // Simulate turn/interrupt returning {} without ever emitting turn/completed
+      return {};
+    });
+    const svc = new SupervisorService({ client, runtimeStatePath: null });
+    const sess = await svc.startSession({ cwd: "/repo" });
+    await svc.dispatch({ threadId: sess.threadId, prompt: "hang forever" });
+
+    // Force short wait timeout via direct waitForTurnEnd patch
+    const mon = svc.monitors.get(sess.threadId);
+    mon.waitForTurnEnd = async () => false;
+
+    await assert.rejects(
+      () => svc.interrupt({ threadId: sess.threadId, followUpPrompt: "next task" }),
+      /stop confirmation timed out/,
+    );
+    // Must not have started a concurrent second turn
+    assert.equal(client.requests.filter((r) => r.method === "turn/start").length, 1);
+
+    // Auto-interrupt failure must clear autoInterruptInFlightTurnId and record failure
+    client.rpcHandlers.set("turn/interrupt", () => {
+      throw new Error("socket write failed");
+    });
+    await svc._fireAutoInterrupt(mon, { type: "loop_detected" }, "turn_1");
+    assert.equal(mon.autoInterruptInFlightTurnId, null);
+    assert.equal(mon.autoInterruptedTurnId, null);
+  });
+
+  it("P1-6: respond preserves pending request on send error and disconnect invalidates stale pending requests", async () => {
+    const client = new MockCodexClient();
+    const svc = new SupervisorService({ client, defaultMode: "strict", runtimeStatePath: null });
+    const sess = await svc.startSession({ cwd: "/repo" });
+    await svc.dispatch({ threadId: sess.threadId, prompt: "work" });
+
+    client.emit("serverRequest", {
+      id: 601,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: sess.threadId, turnId: "turn_1", itemId: "cmd_601", command: "rm -rf build", cwd: "/repo" },
+    });
+    const req601 = [...svc.monitors.get(sess.threadId).pendingRequests.values()].find(
+      (p) => p.rpcId === 601,
+    );
+    assert.ok(req601?.requestId);
+    assert.equal(svc.requestIndex.get(req601.requestId), sess.threadId);
+
+    // Simulate transport send error -> pending request MUST stay intact for retry
+    const origRespond = client.respondServerRequest.bind(client);
+    client.respondServerRequest = () => {
+      throw new Error("broken pipe");
+    };
+    await assert.rejects(
+      () => svc.respond({ requestId: req601.requestId, decision: "accept" }),
+      /broken pipe/,
+    );
+    assert.equal(svc.requestIndex.get(req601.requestId), sess.threadId);
+    assert.equal(svc.monitors.get(sess.threadId).pendingRequests.has(req601.requestId), true);
+    client.respondServerRequest = origRespond;
+
+    // Simulate client disconnect -> stale pending request invalidated and removed from requestIndex
+    client.emit("disconnected", { code: 1, signal: null });
+    assert.equal(svc.requestIndex.has(req601.requestId), false);
+    assert.equal(svc.monitors.get(sess.threadId).pendingRequests.size, 0);
+  });
+
+  it("P1-7: multiplexed watch wakes thread B on matching anomaly even when thread A has non-matching pending request", async () => {
+    const client = new MockCodexClient();
+    let seq = 1;
+    client.rpcHandlers.set("thread/start", (params) => ({
+      thread: { id: `thr_mux_${seq++}`, cwd: params.cwd },
+      cwd: params.cwd,
+    }));
+    const svc = new SupervisorService({ client, runtimeStatePath: null });
+    const sA = await svc.startSession({ cwd: "/repo-a" });
+    const sB = await svc.startSession({ cwd: "/repo-b" });
+
+    // A has ask_supervisor pending (NOT in wakeOn: ["anomaly"])
+    client.emit("serverRequest", {
+      id: 701,
+      method: "item/tool/call",
+      params: {
+        threadId: sA.threadId,
+        turnId: "turn_a",
+        callId: "c_a",
+        tool: "ask_supervisor",
+        arguments: { question: "hi?" },
+      },
+    });
+    // B already has an anomaly (IS in wakeOn: ["anomaly"])
+    svc.monitors.get(sB.threadId)._emitAnomaly({
+      type: "loop_detected",
+      severity: "high",
+      message: "Looping on B",
+    });
+
+    const digest = await svc.watch({
+      threadIds: [sA.threadId, sB.threadId],
+      wakeOn: ["anomaly"],
+      waitSeconds: 2,
+    });
+    assert.equal(digest.threadId, sB.threadId);
+    assert.equal(digest.wakeReason, "anomaly");
+  });
+
+  it("P1-8: empty command is high-risk, quoted Git paths parse cleanly, and symlink escape is blocked", () => {
+    const emptyRisk = classifyCommandRisk({ command: "   ", cwd: "/repo", threadCwd: "/repo" });
+    assert.equal(emptyRisk.highRisk, true);
+    assert.ok(emptyRisk.reasons.includes("empty_or_unknown_command"));
+
+    const diffText = [
+      'diff --git "a/src/my file.js" "b/src/my file.js"',
+      '--- "a/src/my file.js"',
+      '+++ "b/src/my file.js"',
+      "@@ -1 +1,2 @@",
+      " const a = 1;",
+      "+const b = 2;",
+    ].join("\n");
+    const stats = parseUnifiedDiffStats(diffText);
+    assert.deepEqual(stats.files, ["src/my file.js"]);
+    assert.equal(stats.addedLines, 1);
+
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-symlink-"));
+    const repoDir = path.join(root, "repo");
+    const outsideDir = path.join(root, "outside");
+    fs.mkdirSync(repoDir);
+    fs.mkdirSync(outsideDir);
+    fs.writeFileSync(path.join(outsideDir, "secret.txt"), "top-secret", "utf8");
+    const linkDir = path.join(repoDir, "escape");
+    fs.symlinkSync(outsideDir, linkDir);
+    try {
+      assert.equal(isPathAllowed(path.join(linkDir, "secret.txt"), repoDir), false);
+      assert.equal(isPathAllowed(path.join(linkDir, "new-file.txt"), repoDir), false);
+      assert.equal(isPathAllowed(path.join(repoDir, "safe.js"), repoDir), true);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("P1-10 & P1-11 & 120s heartbeat: idempotent re-attach, fork completion gate wiring, bounded command index, and 120s default heartbeat", async () => {
+    const client = new MockCodexClient();
+    client.rpcHandlers.set("thread/resume", (params) => ({
+      thread: { id: params.threadId, cwd: "/repo" },
+      cwd: "/repo",
+    }));
+    client.rpcHandlers.set("thread/fork", () => ({
+      thread: { id: "thr_forked", cwd: "/repo" },
+      cwd: "/repo",
+    }));
+    const svc = new SupervisorService({ client, runtimeStatePath: null });
+    assert.equal(svc.defaultHeartbeatSec, 120);
+
+    const s1 = await svc.startSession({ cwd: "/repo", verifyCommands: ["npm test"] });
+    const mon1 = svc.monitors.get(s1.threadId);
+    assert.equal(mon1.heartbeatSec, 120);
+    mon1.turnSnapshots.set("turn_keep", { treeSha: "abc123" });
+
+    // P1-10: Re-attaching the same threadId must reuse existing monitor without dropping snapshots
+    await svc.startSession({ threadId: s1.threadId, cwd: "/repo" });
+    assert.strictEqual(svc.monitors.get(s1.threadId), mon1);
+    assert.equal(mon1.turnSnapshots.get("turn_keep").treeSha, "abc123");
+
+    // P1-10: forkSession wires onCompletionGateReject via shared factory
+    const forked = await svc.forkSession({ threadId: s1.threadId });
+    const forkMon = svc.monitors.get(forked.threadId);
+    assert.equal(typeof forkMon.onCompletionGateReject, "function");
+
+    // P1-11: Pushing 50 commands evicts old entries from both commands[] and commandsById
+    for (let i = 1; i <= 50; i++) {
+      mon1.handleNotification("item/started", {
+        threadId: s1.threadId,
+        turnId: "turn_1",
+        item: { id: `cmd_${i}`, type: "commandExecution", command: `echo ${i}` },
+      });
+    }
+    assert.equal(mon1.commands.length, 40);
+    assert.equal(mon1.commandsById.size, 40);
+    assert.equal(mon1.commandsById.has("cmd_1"), false);
+    assert.equal(mon1.commandsById.has("cmd_50"), true);
+
+    // P1-11: External serverRequest/resolved cleans global requestIndex
+    client.emit("serverRequest", {
+      id: 1101,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: s1.threadId, turnId: "turn_1", itemId: "cmd_ext", command: "rm -rf dist", cwd: "/repo" },
+    });
+    const req1101 = [...mon1.pendingRequests.values()].find((p) => p.rpcId === 1101);
+    assert.ok(req1101?.requestId);
+    assert.equal(svc.requestIndex.has(req1101.requestId), true);
+    client.emit("notification", {
+      method: "serverRequest/resolved",
+      params: { threadId: s1.threadId, requestId: 1101 },
+    });
+    assert.equal(svc.requestIndex.has(req1101.requestId), false);
   });
 });

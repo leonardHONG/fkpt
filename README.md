@@ -17,7 +17,7 @@ Antigravity (Architect & Supervisor)
 │    for safe in-scope edits/commands; gates risky actions)   │
 │  • Zero-token watchdog: loops, scope drift, large diff,     │
 │    120s stall detector, >=85% context window pressure       │
-│  • Quiet 180s heartbeat ("do not disturb when healthy")     │
+│  • Quiet 120s heartbeat ("do not disturb when healthy")     │
 │  • Self-learning Failure Harness:                           │
 │    - Auto-captures failure/intervention signals per session │
 │    - Persists deduplicated project & global rules           │
@@ -40,9 +40,9 @@ Because the plugin connects to your **shared local `codex app-server` daemon** b
 
 | Mode | Plan Review | Normal File Edits / Safe Cmds | Dangerous / Out-of-Scope / Harness-Blocked | Anomaly & Stall Watchdog | Quiet Heartbeat |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **`balanced` (default)** | Wake (`plan_ready`) | Auto-approve (<1ms) | Pause & Gate (`approval_required`) | Enabled (120s stall) | 180s (silent when healthy) |
-| **`strict`** | Wake (`plan_ready`) | Pause & Gate | Pause & Gate | Enabled (120s stall) | 180s |
-| **`autonomous`** | Silent | Auto-approve | Pause & Gate (high-risk / harness) | Enabled (120s stall) | 180s |
+| **`balanced` (default)** | Wake (`plan_ready`) | Auto-approve (<1ms) | Pause & Gate (`approval_required`) | Enabled (120s stall) | 120s (silent when healthy) |
+| **`strict`** | Wake (`plan_ready`) | Pause & Gate | Pause & Gate | Enabled (120s stall) | 120s |
+| **`autonomous`** | Silent | Auto-approve | Pause & Gate (high-risk / harness) | Enabled (120s stall) | 120s |
 
 ## Self-Learning Failure Harness
 
@@ -108,7 +108,7 @@ chmod +x ./scripts/install-global.sh
 
 - `CODEX_SUPERVISOR_TRANSPORT`: `daemon` (default), `stdio`, or `ws`
 - `CODEX_SUPERVISOR_MODE`: `balanced` (default), `strict`, or `autonomous`
-- `CODEX_SUPERVISOR_HEARTBEAT_SEC`: default `180` (quiet 3-min heartbeat)
+- `CODEX_SUPERVISOR_HEARTBEAT_SEC`: default `120` (quiet 2-min heartbeat, safely under Antigravity's 180s MCP timeout)
 - `CODEX_SUPERVISOR_STALL_SEC`: default `120` (wake on 2-min zero-activity stall; `0` disables)
 - `CODEX_SUPERVISOR_GLOBAL_HARNESS`: optional override path for global `harness.json`
 - `CODEX_APP_SERVER_SOCK`: optional custom Unix socket path

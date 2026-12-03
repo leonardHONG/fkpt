@@ -217,6 +217,45 @@ describe("Codex Live UI selection & stale-snapshot guard (Priority 1)", () => {
       { epoch: state.selectionEpoch },
     );
     assert.match(state.snapshot.selected.diff, /\+hello/);
+
+    // P1-12 regression: switching to Commands/Harness (`includeDiff: false` -> `diff: null`)
+    // MUST NOT wipe `cachedDiffText`, so switching back to Diff (`diffUnchanged: true`) keeps `+hello`!
+    acceptSnapshot(
+      state,
+      {
+        selectedThreadId: "thr_1",
+        threads,
+        selected: {
+          threadId: "thr_1",
+          turnId: "t1",
+          diffHash: "abc123",
+          diffIncluded: false,
+          diffUnchanged: false,
+          diff: null,
+        },
+      },
+      { epoch: state.selectionEpoch },
+    );
+    assert.match(state.cachedDiffText, /\+hello/);
+    assert.match(state.snapshot.selected.diff, /\+hello/);
+
+    acceptSnapshot(
+      state,
+      {
+        selectedThreadId: "thr_1",
+        threads,
+        selected: {
+          threadId: "thr_1",
+          turnId: "t1",
+          diffHash: "abc123",
+          diffIncluded: true,
+          diffUnchanged: true,
+          diff: "",
+        },
+      },
+      { epoch: state.selectionEpoch },
+    );
+    assert.match(state.snapshot.selected.diff, /\+hello/);
   });
 
   it("clusters threads by project, rolls up worktrees, nests same-project forks, disambiguates duplicate folder names, and filters cleanly", () => {

@@ -10,45 +10,27 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolveRuntimeStatePath } from "./stop-hook.mjs";
+import { readAggregatedRuntimeState } from "./stop-hook.mjs";
 
 export const CODEX_LIVE_SIDECAR_URL = "sidecar://codex-supervisor/live/";
 export const CODEX_LIVE_SIDECAR_LINK = `[打开 Codex Live 实时监控侧边栏 →](${CODEX_LIVE_SIDECAR_URL})`;
 
-function isPidAlive(pid) {
-  if (!pid || typeof pid !== "number" || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err?.code === "EPERM";
-  }
-}
-
-function readLiveRuntimeCounts({
-  runtimeStatePath = resolveRuntimeStatePath(),
-  checkPid = isPidAlive,
-} = {}) {
-  if (!runtimeStatePath || !fs.existsSync(runtimeStatePath)) return null;
-  try {
-    const state = JSON.parse(fs.readFileSync(runtimeStatePath, "utf8"));
-    if (!state || !checkPid(state.pid)) return null;
-    const sessions = Array.isArray(state.sessions) ? state.sessions : [];
-    const running = sessions.filter(
-      (s) => s?.turnStatus === "inProgress" || s?.turnStatus === "active",
-    ).length;
-    const pending = sessions.reduce(
-      (acc, s) => acc + (Number(s?.pendingCount) || 0),
-      0,
-    );
-    return {
-      total: sessions.length,
-      running,
-      pending,
-    };
-  } catch {
-    return null;
-  }
+function readLiveRuntimeCounts(opts = {}) {
+  const state = readAggregatedRuntimeState(opts);
+  if (!state || !Array.isArray(state.sessions)) return null;
+  const sessions = state.sessions;
+  const running = sessions.filter(
+    (s) => s?.turnStatus === "inProgress" || s?.turnStatus === "active",
+  ).length;
+  const pending = sessions.reduce(
+    (acc, s) => acc + (Number(s?.pendingCount) || 0),
+    0,
+  );
+  return {
+    total: sessions.length,
+    running,
+    pending,
+  };
 }
 
 export function buildSessionStartBanner(counts = null) {

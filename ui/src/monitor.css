@@ -447,10 +447,36 @@ button:disabled {
 
 /* ── Main Workspace ──────────────────────────────────────────────────────── */
 .workspace {
+  position: relative;
   display: flex;
   flex: 1;
   min-height: 0;
   overflow: hidden;
+}
+
+.sidebar-backdrop {
+  display: none;
+}
+
+.sidebar-title-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 9px 11px 6px;
+  font-size: 11.5px;
+  font-weight: 650;
+  color: var(--fg-1);
+}
+
+.sidebar-title-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sidebar-close-btn {
+  display: none;
 }
 
 /* ── Left Clustered Sidebar (>= 740px) ───────────────────────────────────── */
@@ -742,9 +768,37 @@ button:disabled {
   color: var(--fg-2) !important;
 }
 
+.sidebar.collapsed-desktop {
+  display: none;
+}
+
 @media (max-width: 739px) {
-  .sidebar { display: none; }
-  .compact-picker { display: flex; }
+  .sidebar {
+    display: none;
+  }
+  .sidebar.drawer-open {
+    display: flex;
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: min(86vw, 290px);
+    z-index: 45;
+    box-shadow: var(--shadow-md);
+  }
+  .sidebar.drawer-open .sidebar-close-btn {
+    display: inline-flex;
+  }
+  .sidebar-backdrop.visible {
+    display: block;
+    position: absolute;
+    inset: 0;
+    z-index: 40;
+    background: rgba(0, 0, 0, 0.32);
+  }
+  .compact-picker {
+    display: flex;
+  }
 }
 
 /* ── Main Detail Pane ────────────────────────────────────────────────────── */
@@ -1089,11 +1143,28 @@ button:disabled {
 .tabs {
   display: flex;
   align-items: center;
-  gap: 2px;
-  padding: 6px 16px 0;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 14px 0;
   border-bottom: 1px solid var(--line-2);
   flex-shrink: 0;
   background: var(--bg-1);
+}
+
+.tabs-left {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.tabs-right {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  padding-bottom: 4px;
 }
 
 .tab-btn {
@@ -1102,12 +1173,17 @@ button:disabled {
   border-radius: 7px 7px 0 0;
   background: transparent;
   color: var(--fg-2);
-  padding: 7px 11px;
+  padding: 7px 10px;
   font-weight: 550;
   font-size: 12px;
+  white-space: nowrap;
   display: inline-flex;
   align-items: center;
   gap: 5px;
+}
+
+.tab-btn.hidden {
+  display: none;
 }
 
 .tab-btn:hover {
@@ -1138,15 +1214,165 @@ button:disabled {
   color: var(--accent);
 }
 
-/* ── Scrollable Tab Content ──────────────────────────────────────────────── */
+/* ── Scrollable Tab Content & Jump-to-Bottom ─────────────────────────────── */
+.tab-body-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
 .tab-body {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 14px 16px 18px;
+  overscroll-behavior: contain;
+  scroll-behavior: auto;
+  padding: 14px 16px 22px;
   display: flex;
   flex-direction: column;
   gap: 11px;
+}
+
+.scroll-bottom-btn {
+  position: absolute;
+  right: 16px;
+  bottom: 12px;
+  z-index: 25;
+  border-radius: 999px;
+  padding: 5px 11px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--bg-2);
+  color: var(--fg-1);
+  border: 1px solid var(--line-1);
+  box-shadow: var(--shadow-md);
+}
+
+.scroll-bottom-btn.hidden {
+  display: none;
+}
+
+/* ── Full Scrollable Live Conversation Transcript ──────────────────────────── */
+.transcript-stream {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.transcript-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px;
+  font-size: 11px;
+  color: var(--fg-3);
+}
+
+.msg-card {
+  background: var(--bg-1);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  box-shadow: var(--shadow-xs);
+}
+
+.msg-card.msg-user {
+  background: var(--bg-2);
+  border-left: 3px solid var(--accent);
+}
+
+.msg-card.msg-commentary {
+  background: var(--bg-2);
+  opacity: 0.92;
+}
+
+.msg-card.msg-streaming {
+  border-color: rgba(37, 99, 235, 0.32);
+  border-left: 3px solid var(--accent);
+}
+
+.msg-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--line-2);
+  background: var(--bg-2);
+  font-size: 11px;
+  color: var(--fg-2);
+}
+
+.msg-card-role {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 650;
+  color: var(--fg-1);
+}
+
+.msg-card-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--fg-3);
+  font-size: 10.5px;
+}
+
+.msg-card-body {
+  padding: 12px 14px;
+  user-select: text;
+}
+
+/* ── Unified Diff & Commands Workbench Sub-Filter ────────────────────────── */
+.workbench-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.workbench-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  background: var(--bg-2);
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+}
+
+.workbench-seg-btn {
+  border: none;
+  background: transparent;
+  color: var(--fg-2);
+  padding: 4px 10px;
+  font-size: 11px;
+  font-weight: 550;
+  border-radius: 6px;
+}
+
+.workbench-seg-btn:hover:not(.active) {
+  color: var(--fg-1);
+  background: var(--bg-3);
+}
+
+.workbench-seg-btn.active {
+  background: var(--bg-1);
+  color: var(--accent);
+  font-weight: 650;
+  box-shadow: var(--shadow-xs);
+}
+
+.workbench-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .tab-body > * {

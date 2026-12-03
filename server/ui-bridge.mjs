@@ -5,12 +5,10 @@ import os from "node:os";
 import path from "node:path";
 
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
+const ACTION_FAST_SNAPSHOT_TIMEOUT_MS = 3000;
 
-export function resolveUiBridgePath() {
-  if (process.env.CODEX_SUPERVISOR_UI_BRIDGE) {
-    return path.resolve(process.env.CODEX_SUPERVISOR_UI_BRIDGE);
-  }
-  const baseDir =
+export function resolvePluginDataDir() {
+  return (
     process.env.PLUGIN_DATA ||
     path.join(
       os.homedir(),
@@ -18,8 +16,27 @@ export function resolveUiBridgePath() {
       "antigravity",
       "plugin_data",
       "codex-supervisor",
-    );
-  return path.join(baseDir, "ui-bridge.json");
+    )
+  );
+}
+
+/**
+ * Per-instance bridge descriptor path (`<plugin_data>/bridges/pid-<pid>.json`)
+ * so multiple concurrent Antigravity windows / MCP Server processes NEVER
+ * overwrite or delete each other's bridge registration (P1-1).
+ *
+ * If `CODEX_SUPERVISOR_UI_BRIDGE` is explicitly set (e.g. in single-instance
+ * tests), that exact path is honored.
+ */
+export function resolveUiBridgePath() {
+  if (process.env.CODEX_SUPERVISOR_UI_BRIDGE) {
+    return path.resolve(process.env.CODEX_SUPERVISOR_UI_BRIDGE);
+  }
+  return path.join(resolvePluginDataDir(), "bridges", `pid-${process.pid}.json`);
+}
+
+export function resolveUiBridgeDir() {
+  return path.join(resolvePluginDataDir(), "bridges");
 }
 
 function isPidAlive(pid) {
@@ -92,11 +109,33 @@ function sendJson(res, statusCode, body) {
   res.end(payload);
 }
 
+function raceWithTimeout(promise, ms, fallbackValue = null) {
+  let timer = null;
+  return Promise.race([
+    promise.finally(() => {
+      if (timer) clearTimeout(timer);
+    }),
+    new Promise((resolve) => {
+      timer = setTimeout(() => resolve(fallbackValue), ms);
+    }),
+  ]);
+}
+
+function isPreConnectNetworkError(err) {
+  const code = err?.code || err?.cause?.code || "";
+  return (
+    code === "ECONNREFUSED" ||
+    code === "ENOTFOUND" ||
+    code === "EHOSTUNREACH" ||
+    code === "ENOENT"
+  );
+}
+
 /**
- * Loopback-only, Bearer-token authenticated HTTP bridge hosted inside the
+ * Loopback-only, Bearer-token authenticated HTTP bridge hosted inside each
  * codex-supervisor MCP server process so the Antigravity Sidecar UI
- * (`sidecar://codex-supervisor/live/`) shares the EXACT live in-memory
- * SupervisorService (monitors, pending approvals, plan gates, git snapshots).
+ * (`sidecar://codex-supervisor/live/`) shares live in-memory SupervisorService
+ * state without cross-window descriptor clobbering.
  */
 export class UiBridgeServer {
   constructor(service, { bridgePath = resolveUiBridgePath() } = {}) {
@@ -151,10 +190,18 @@ export class UiBridgeServer {
           const args = await readJsonBody(req);
           try {
             const actionResult = await this.service.executeUiAction(args || {});
-            const snapshot = await this.service.getMonitorSnapshot({
-              threadId: actionResult?.threadId || args?.threadId || null,
-              forceRefresh: true,
-            });
+            // P0-4: Bound post-action snapshot refresh so slow daemon listing NEVER
+            // causes a write request to time out after side effects already succeeded!
+            const snapshot = await raceWithTimeout(
+              this.service
+                .getMonitorSnapshot({
+                  threadId: actionResult?.threadId || args?.threadId || null,
+                  forceRefresh: true,
+                })
+                .catch(() => null),
+              ACTION_FAST_SNAPSHOT_TIMEOUT_MS,
+              null,
+            );
             sendJson(res, 200, { actionResult, snapshot });
           } catch (err) {
             sendJson(res, 200, {
@@ -255,10 +302,10 @@ export class UiBridgeServer {
   }
 }
 
-export function readLiveUiBridge(bridgePath = resolveUiBridgePath()) {
-  if (!bridgePath || !fs.existsSync(bridgePath)) return null;
+function parseLiveDescriptorFile(filePath, { pruneDead = false } = {}) {
+  if (!filePath || !fs.existsSync(filePath)) return null;
   try {
-    const raw = JSON.parse(fs.readFileSync(bridgePath, "utf8"));
+    const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
     if (
       !raw ||
       typeof raw.pid !== "number" ||
@@ -270,19 +317,96 @@ export function readLiveUiBridge(bridgePath = resolveUiBridgePath()) {
       return null;
     }
     if (!isPidAlive(raw.pid)) {
+      if (pruneDead) {
+        try {
+          fs.unlinkSync(filePath);
+        } catch {
+          // Ignore prune errors
+        }
+      }
       return null;
     }
-    return raw;
+    return { ...raw, _filePath: filePath };
   } catch {
     return null;
   }
+}
+
+/**
+ * List all live MCP UI bridges (supports both a per-instance bridges directory
+ * and an explicit single descriptor file path). Sorted newest-started first.
+ */
+export function listLiveUiBridges(bridgePathOrDir = null) {
+  const results = [];
+  const seen = new Set();
+  const push = (desc) => {
+    if (!desc) return;
+    const key = `${desc.pid}:${desc.port}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    results.push(desc);
+  };
+
+  if (bridgePathOrDir) {
+    try {
+      if (fs.existsSync(bridgePathOrDir)) {
+        const st = fs.statSync(bridgePathOrDir);
+        if (st.isDirectory()) {
+          for (const entry of fs.readdirSync(bridgePathOrDir)) {
+            if (!entry.endsWith(".json")) continue;
+            push(
+              parseLiveDescriptorFile(path.join(bridgePathOrDir, entry), {
+                pruneDead: true,
+              }),
+            );
+          }
+        } else {
+          push(parseLiveDescriptorFile(bridgePathOrDir, { pruneDead: false }));
+        }
+      }
+    } catch {
+      // Ignore fs errors
+    }
+  } else {
+    // Default discovery: scan per-PID bridges directory + legacy ui-bridge.json
+    const bridgesDir = resolveUiBridgeDir();
+    if (fs.existsSync(bridgesDir)) {
+      try {
+        for (const entry of fs.readdirSync(bridgesDir)) {
+          if (!entry.endsWith(".json")) continue;
+          push(
+            parseLiveDescriptorFile(path.join(bridgesDir, entry), {
+              pruneDead: true,
+            }),
+          );
+        }
+      } catch {
+        // Ignore directory scan errors
+      }
+    }
+    const legacyFile = path.join(resolvePluginDataDir(), "ui-bridge.json");
+    push(parseLiveDescriptorFile(legacyFile, { pruneDead: true }));
+  }
+
+  results.sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
+  return results;
+}
+
+export function readLiveUiBridge(bridgePathOrDir = null) {
+  if (bridgePathOrDir) {
+    return listLiveUiBridges(bridgePathOrDir)[0] || null;
+  }
+  if (process.env.CODEX_SUPERVISOR_UI_BRIDGE) {
+    return listLiveUiBridges(path.resolve(process.env.CODEX_SUPERVISOR_UI_BRIDGE))[0] || null;
+  }
+  return listLiveUiBridges(null)[0] || null;
 }
 
 export async function callUiBridge(
   bridge,
   endpoint,
   payload = {},
-  { timeoutMs = 15000 } = {},
+  { timeoutMs = 15000, isWrite = false } = {},
 ) {
   if (!bridge?.port || !bridge?.token) {
     const err = new Error("UI bridge descriptor missing");
@@ -302,14 +426,36 @@ export async function callUiBridge(
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
+    // P0-4: For write endpoints, ONLY treat definite pre-connect refusal (ECONNREFUSED)
+    // as bridgeUnavailable; timeouts / mid-flight drops have UNKNOWN side effects and
+    // MUST NEVER be replayed on another backend!
+    if (isWrite && !isPreConnectNetworkError(err)) {
+      const unknownErr = new Error(
+        `Write request to MCP UI bridge timed out or dropped after send (${err?.message || err}); outcome is unknown and replay was blocked.`,
+      );
+      unknownErr.writeOutcomeUnknown = true;
+      unknownErr.bridgeUnavailable = false;
+      throw unknownErr;
+    }
     const wrapped = new Error(`UI bridge unreachable: ${err?.message || err}`);
     wrapped.bridgeUnavailable = true;
     throw wrapped;
   }
 
-  if (res.status === 401 || res.status >= 500) {
-    const err = new Error(`UI bridge HTTP ${res.status}`);
+  if (res.status === 401) {
+    const err = new Error("UI bridge HTTP 401");
     err.bridgeUnavailable = true;
+    throw err;
+  }
+
+  if (res.status >= 500) {
+    const err = new Error(`UI bridge HTTP ${res.status}`);
+    if (isWrite) {
+      err.writeOutcomeUnknown = true;
+      err.bridgeUnavailable = false;
+    } else {
+      err.bridgeUnavailable = true;
+    }
     throw err;
   }
 

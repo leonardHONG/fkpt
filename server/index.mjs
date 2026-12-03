@@ -78,7 +78,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: "codex_session_start",
     description:
-      "Start a new supervised Codex thread (or attach to an existing threadId on the shared daemon). Automatically loads learned failure-harness rules (both prompt guardrails and runtime watchdog blockers). Defaults to quiet balanced mode: plan review, dangerous/out-of-scope approval gating, anomaly & stall watchdog, ask_supervisor tool, and 180s quiet heartbeat.",
+      "Start a new supervised Codex thread (or attach to an existing threadId on the shared daemon). Automatically loads learned failure-harness rules (both prompt guardrails and runtime watchdog blockers). Defaults to quiet balanced mode: plan review, dangerous/out-of-scope approval gating, anomaly & stall watchdog, ask_supervisor tool, and 120s quiet heartbeat.",
     inputSchema: {
       type: "object",
       properties: {
@@ -108,7 +108,7 @@ export const TOOL_DEFINITIONS = [
           type: "string",
           enum: ["balanced", "strict", "autonomous"],
           description:
-            "Supervision mode. balanced (default): plan review + dangerous/out-of-scope approval gates + anomaly/stall watchdog + 180s quiet heartbeat, ordinary in-scope edits auto-approved. strict: gate all commands and file changes. autonomous: gate only critical risks and ask_supervisor.",
+            "Supervision mode. balanced (default): plan review + dangerous/out-of-scope approval gates + anomaly/stall watchdog + 120s quiet heartbeat, ordinary in-scope edits auto-approved. strict: gate all commands and file changes. autonomous: gate only critical risks and ask_supervisor.",
           default: "balanced",
         },
         approvalPolicy: {
@@ -124,8 +124,8 @@ export const TOOL_DEFINITIONS = [
         },
         heartbeatSec: {
           type: "integer",
-          description: "Quiet heartbeat interval in seconds for codex_watch (default: 180, non-intrusive when healthy).",
-          default: 180,
+          description: "Quiet heartbeat interval in seconds for codex_watch (default: 120, safely under Antigravity's 180s MCP tool timeout).",
+          default: 120,
         },
         stallSec: {
           type: "integer",
@@ -332,7 +332,7 @@ export const TOOL_DEFINITIONS = [
         },
         waitSeconds: {
           type: "integer",
-          description: "Max seconds to wait before returning a quiet heartbeat digest (1-600, default: session heartbeatSec = 180).",
+          description: "Max seconds to wait before returning a quiet heartbeat digest (1-600, default: session heartbeatSec = 120).",
         },
         wakeOn: {
           type: "array",

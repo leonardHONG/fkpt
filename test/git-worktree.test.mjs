@@ -68,9 +68,93 @@ describe("Atomic Git Snapshot rollback (git-snapshot.mjs)", () => {
       fs.rmSync(repo, { recursive: true, force: true });
     }
   });
+
+  it("P0-2: scoped rollback on shared checkout only restores task-touched files and preserves sibling window edits/files", async () => {
+    const repo = makeTempGitRepo();
+    try {
+      fs.writeFileSync(path.join(repo, "sibling.js"), "export const s = 1;\n", "utf8");
+      execFileSync("git", ["add", "sibling.js"], { cwd: repo });
+      execFileSync("git", ["commit", "-q", "-m", "add sibling"], { cwd: repo });
+
+      const snap = await captureWorkspaceSnapshot(repo);
+
+      // Task A edits app.js and creates codex-new.js
+      fs.writeFileSync(path.join(repo, "app.js"), "export const v = 999;\n", "utf8");
+      fs.writeFileSync(path.join(repo, "codex-new.js"), "temp\n", "utf8");
+
+      // Sibling Window B concurrently edits sibling.js and creates sibling-new.js
+      fs.writeFileSync(path.join(repo, "sibling.js"), "export const s = 2;\n", "utf8");
+      fs.writeFileSync(path.join(repo, "sibling-new.js"), "keep me\n", "utf8");
+
+      const restored = await restoreWorkspaceSnapshot(snap, {
+        isolatedWorktree: false,
+        touchedPaths: ["app.js", "codex-new.js"],
+      });
+      assert.equal(restored.restored, true);
+      assert.equal(restored.mode, "scoped");
+
+      // Task A's files restored/cleaned
+      assert.equal(fs.readFileSync(path.join(repo, "app.js"), "utf8"), "export const v = 1;\n");
+      assert.equal(fs.existsSync(path.join(repo, "codex-new.js")), false);
+
+      // Sibling Window B's edits and new files MUST survive completely untouched!
+      assert.equal(fs.readFileSync(path.join(repo, "sibling.js"), "utf8"), "export const s = 2;\n");
+      assert.equal(fs.readFileSync(path.join(repo, "sibling-new.js"), "utf8"), "keep me\n");
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("Git Worktree Sandbox (worktree.mjs)", () => {
+  it("P0-3: pins targetBranch on create, refuses branch mismatch, and never aborts a pre-existing user merge", async () => {
+    const repo = makeTempGitRepo();
+    try {
+      const mainBranch = execFileSync("git", ["symbolic-ref", "--short", "HEAD"], {
+        cwd: repo,
+        encoding: "utf8",
+      }).trim();
+      const wt = await createWorktree({ repoCwd: repo, name: "Pin Check" });
+      assert.equal(wt.targetBranch, mainBranch);
+
+      fs.writeFileSync(path.join(wt.worktreePath, "wt-only.js"), "export const x = 1;\n", "utf8");
+
+      // User switches main repo to another branch mid-task
+      execFileSync("git", ["checkout", "-q", "-b", "other-branch"], { cwd: repo });
+      const mismatch = await mergeWorktree({
+        repoRoot: wt.repoRoot,
+        worktreePath: wt.worktreePath,
+        branch: wt.branch,
+        targetBranch: wt.targetBranch,
+      });
+      assert.equal(mismatch.merged, false);
+      assert.equal(mismatch.branchMismatch, true);
+      assert.equal(mismatch.expectedBranch, mainBranch);
+      assert.equal(mismatch.currentBranch, "other-branch");
+
+      // Switch back to mainBranch and simulate a pre-existing user merge conflict (MERGE_HEAD present)
+      execFileSync("git", ["checkout", "-q", mainBranch], { cwd: repo });
+      const headSha = execFileSync("git", ["rev-parse", "HEAD"], {
+        cwd: repo,
+        encoding: "utf8",
+      }).trim();
+      fs.writeFileSync(path.join(repo, ".git", "MERGE_HEAD"), `${headSha}\n`, "utf8");
+
+      const blocked = await mergeWorktree({
+        repoRoot: wt.repoRoot,
+        worktreePath: wt.worktreePath,
+        branch: wt.branch,
+        targetBranch: wt.targetBranch,
+      });
+      assert.equal(blocked.merged, false);
+      assert.equal(blocked.preExistingMerge, true);
+      // User's MERGE_HEAD MUST still be intact (not aborted!)
+      assert.equal(fs.existsSync(path.join(repo, ".git", "MERGE_HEAD")), true);
+      fs.unlinkSync(path.join(repo, ".git", "MERGE_HEAD"));
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
   it("creates an isolated worktree, inspects diff, merges back cleanly, and cleans up", async () => {
     const repo = makeTempGitRepo();
     try {

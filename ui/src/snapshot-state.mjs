@@ -26,6 +26,10 @@ export function createMonitorUiState() {
     cachedDiffText: "",
     sidebarFilter: "all", // all | running | supervised | desktop
     sidebarQuery: "",
+    sidebarDrawerOpen: false, // slide-out History drawer on narrow viewports
+    sidebarCollapsedDesktop: false, // optional hide on wide viewports
+    mergeDiffAndCommands: true, // compress Diff + Commands into one unified tab by default
+    workbenchFilter: "all", // all | diff | commands (when merged)
     moreMenuOpen: false,
     hostCapabilities: {},
     pollTimer: null,
@@ -238,16 +242,25 @@ export function acceptSnapshot(
     state.selectedThreadId = snapThreadId;
   }
 
-  // Rehydrate cached diff text on incremental `diffUnchanged: true` responses
+  // P1-12: Rehydrate cached diff text safely — NEVER overwrite cache when server
+  // omitted diff (`diff === null`, e.g. includeDiff: false on Commands/Harness tab),
+  // and verify BOTH threadId and diffHash match before reusing cached text!
   if (snapshot.selected) {
-    if (
-      snapshot.selected.diffUnchanged &&
-      state.cachedDiffThreadId === snapThreadId
-    ) {
-      snapshot.selected.diff = state.cachedDiffText;
+    const incomingHash = snapshot.selected.diffHash || "";
+    const cacheMatches =
+      state.cachedDiffThreadId === snapThreadId &&
+      Boolean(incomingHash) &&
+      state.cachedDiffHash === incomingHash;
+
+    if (snapshot.selected.diff === null || snapshot.selected.diffUnchanged) {
+      if (cacheMatches) {
+        snapshot.selected.diff = state.cachedDiffText;
+      } else if (snapshot.selected.diff === null) {
+        snapshot.selected.diff = "";
+      }
     } else if (typeof snapshot.selected.diff === "string") {
       state.cachedDiffThreadId = snapThreadId;
-      state.cachedDiffHash = snapshot.selected.diffHash || "";
+      state.cachedDiffHash = incomingHash;
       state.cachedDiffText = snapshot.selected.diff;
     }
   } else {

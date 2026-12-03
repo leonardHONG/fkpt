@@ -4,11 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-export function resolveRuntimeStatePath() {
-  if (process.env.CODEX_SUPERVISOR_RUNTIME_STATE) {
-    return path.resolve(process.env.CODEX_SUPERVISOR_RUNTIME_STATE);
-  }
-  const baseDir =
+export function resolvePluginDataBaseDir() {
+  return (
     process.env.PLUGIN_DATA ||
     path.join(
       os.homedir(),
@@ -16,8 +13,19 @@ export function resolveRuntimeStatePath() {
       "antigravity",
       "plugin_data",
       "codex-supervisor",
-    );
-  return path.join(baseDir, "runtime-state.json");
+    )
+  );
+}
+
+export function resolveRuntimeStatePath() {
+  if (process.env.CODEX_SUPERVISOR_RUNTIME_STATE) {
+    return path.resolve(process.env.CODEX_SUPERVISOR_RUNTIME_STATE);
+  }
+  return path.join(resolvePluginDataBaseDir(), "runtime-state.json");
+}
+
+export function resolveRuntimeStateDir() {
+  return path.join(resolvePluginDataBaseDir(), "runtime");
 }
 
 function isPidAlive(pid) {
@@ -28,6 +36,80 @@ function isPidAlive(pid) {
   } catch (err) {
     return err?.code === "EPERM";
   }
+}
+
+/**
+ * Aggregate live runtime states from ALL alive per-PID MCP server files
+ * (`<plugin_data>/runtime/pid-*.json`) plus legacy `runtime-state.json` (P1-1),
+ * pruning stale dead-PID files automatically so multiple Antigravity windows
+ * never clobber or blind each other.
+ */
+export function readAggregatedRuntimeState({
+  runtimeDir = resolveRuntimeStateDir(),
+  legacyFilePath = resolveRuntimeStatePath(),
+  checkPid = isPidAlive,
+} = {}) {
+  const candidates = [];
+
+  // Explicit env override points to a single file
+  if (process.env.CODEX_SUPERVISOR_RUNTIME_STATE && legacyFilePath) {
+    candidates.push({ filePath: legacyFilePath, pruneDead: false });
+  } else {
+    if (runtimeDir && fs.existsSync(runtimeDir)) {
+      try {
+        for (const entry of fs.readdirSync(runtimeDir)) {
+          if (!entry.endsWith(".json")) continue;
+          candidates.push({
+            filePath: path.join(runtimeDir, entry),
+            pruneDead: true,
+          });
+        }
+      } catch {
+        // Ignore scan error
+      }
+    }
+    if (legacyFilePath && fs.existsSync(legacyFilePath)) {
+      candidates.push({ filePath: legacyFilePath, pruneDead: false });
+    }
+  }
+
+  const byThreadId = new Map();
+  let latestUpdatedAt = 0;
+
+  for (const { filePath, pruneDead } of candidates) {
+    if (!fs.existsSync(filePath)) continue;
+    try {
+      const state = JSON.parse(fs.readFileSync(filePath, "utf8"));
+      if (!state || typeof state !== "object") continue;
+      if (state.pid && !checkPid(state.pid)) {
+        if (pruneDead) {
+          try {
+            fs.unlinkSync(filePath);
+          } catch {
+            // Ignore cleanup failure
+          }
+        }
+        continue;
+      }
+      latestUpdatedAt = Math.max(latestUpdatedAt, Number(state.updatedAt) || 0);
+      for (const s of Array.isArray(state.sessions) ? state.sessions : []) {
+        if (!s?.threadId) continue;
+        const prev = byThreadId.get(s.threadId);
+        if (!prev || (s.updatedAt || 0) >= (prev.updatedAt || 0)) {
+          byThreadId.set(s.threadId, s);
+        }
+      }
+    } catch {
+      // Ignore malformed/transient files
+    }
+  }
+
+  if (byThreadId.size === 0) return null;
+  return {
+    aggregated: true,
+    updatedAt: latestUpdatedAt || Date.now(),
+    sessions: [...byThreadId.values()],
+  };
 }
 
 function readTranscriptTail(transcriptPath, maxBytes = 256 * 1024) {
@@ -85,7 +167,7 @@ export function evaluateStopHookInput(
   if (!runtimeState || !Array.isArray(runtimeState.sessions) || runtimeState.sessions.length === 0) {
     return {};
   }
-  if (runtimeState.pid && !checkPid(runtimeState.pid)) {
+  if (!runtimeState.aggregated && runtimeState.pid && !checkPid(runtimeState.pid)) {
     return {};
   }
 
@@ -161,16 +243,7 @@ async function main() {
     }
   }
 
-  const statePath = resolveRuntimeStatePath();
-  let runtimeState = null;
-  if (fs.existsSync(statePath)) {
-    try {
-      runtimeState = JSON.parse(fs.readFileSync(statePath, "utf8"));
-    } catch {
-      runtimeState = null;
-    }
-  }
-
+  const runtimeState = readAggregatedRuntimeState();
   const output = evaluateStopHookInput(input, runtimeState);
   process.stdout.write(JSON.stringify(output) + "\n");
 }

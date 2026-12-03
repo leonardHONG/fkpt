@@ -319,6 +319,37 @@ describe("SupervisorService + Harness + Quiet Stall & Context Pressure Integrati
       assert.equal(dStall.wakeReason, "anomaly");
       assert.equal(dStall.anomalies[0].anomalyType, "stall_detected");
 
+      // 5. P1-9: Runtime guards compile from ALL enabled lessons even when maxRules=1 trims prompt text,
+      //    and unsafe catastrophic-backtracking ReDoS regexes are rejected at record time!
+      await svc.recordHarnessLesson({
+        scope: "project",
+        cwd: repoDir,
+        category: "command",
+        rule: "Never run bare docker compose down -v",
+        severity: "low",
+        guard: { blockCommandRegex: "docker\\s+compose\\s+down\\s+-v" },
+      });
+      const compiledTight = svc.harness.compileForSession(repoDir, {
+        maxRules: 1,
+        maxChars: 200,
+      });
+      assert.equal(compiledTight.selectedLessons.length, 1);
+      assert.ok(
+        compiledTight.runtimeGuards.commandGuards.length >= 2,
+        "All enabled runtime guards must remain active regardless of prompt maxRules budget",
+      );
+      await assert.rejects(
+        () =>
+          svc.recordHarnessLesson({
+            scope: "project",
+            cwd: repoDir,
+            category: "command",
+            rule: "Bad nested quantifier",
+            guard: { blockCommandRegex: "(a+)+$" },
+          }),
+        /Unsafe regex guard pattern/i,
+      );
+
       // 5. Turn completes -> learningSummary prompts extracting candidates
       client.emit("notification", {
         method: "turn/completed",
