@@ -6,6 +6,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import {
   captureWorkspaceSnapshot,
+  capturePathFingerprint,
   restoreWorkspaceSnapshot,
 } from "../server/git-snapshot.mjs";
 import {
@@ -52,7 +53,7 @@ describe("Atomic Git Snapshot rollback (git-snapshot.mjs)", () => {
       fs.mkdirSync(path.join(repo, "generated"), { recursive: true });
       fs.writeFileSync(path.join(repo, "generated", "junk.js"), "junk\n", "utf8");
 
-      const restored = await restoreWorkspaceSnapshot(snap);
+      const restored = await restoreWorkspaceSnapshot(snap, { worktreePath: repo });
       assert.equal(restored.restored, true);
       assert.ok(restored.removedNewFiles.includes("generated/junk.js"));
 
@@ -86,10 +87,21 @@ describe("Atomic Git Snapshot rollback (git-snapshot.mjs)", () => {
       fs.writeFileSync(path.join(repo, "sibling.js"), "export const s = 2;\n", "utf8");
       fs.writeFileSync(path.join(repo, "sibling-new.js"), "keep me\n", "utf8");
 
-      const restored = await restoreWorkspaceSnapshot(snap, {
-        isolatedWorktree: false,
-        touchedPaths: ["app.js", "codex-new.js"],
-      });
+      const touchedPaths = ["app.js", "codex-new.js"];
+      const expectedContents = new Map(touchedPaths.map(file => {
+        const abs = path.join(snap.repoRoot, file);
+        return [abs, capturePathFingerprint(snap, abs)];
+      }));
+      const wt = await createWorktree({ repoCwd: repo, name: "other-turn" });
+      const options = { touchedPaths, expectedContents, worktreePath: wt.worktreePath };
+      fs.writeFileSync(path.join(repo, "app.js"), "another window");
+      const conflict = await restoreWorkspaceSnapshot(snap, options);
+      assert.equal(conflict.restored, false);
+      assert.deepEqual(conflict.conflicts, ["app.js"]);
+      assert.equal(fs.readFileSync(path.join(repo, "app.js"), "utf8"), "another window");
+      assert.ok(fs.existsSync(path.join(repo, "codex-new.js")));
+      fs.writeFileSync(path.join(repo, "app.js"), "export const v = 999;\n");
+      const restored = await restoreWorkspaceSnapshot(snap, options);
       assert.equal(restored.restored, true);
       assert.equal(restored.mode, "scoped");
 
@@ -175,10 +187,16 @@ describe("Git Worktree Sandbox (worktree.mjs)", () => {
       });
       assert.ok(diffInfo.dirtyFiles.some((l) => l.includes("feature.js")));
 
+      const lockPath = path.join(repo, ".git", "codex-supervisor-merge.lock");
+      fs.writeFileSync(lockPath, "other supervisor");
+      await assert.rejects(mergeWorktree(wt), /Verify the owner.*other supervisor/);
+      assert.equal(fs.readFileSync(lockPath, "utf8"), "other supervisor");
+      fs.unlinkSync(lockPath);
       const merged = await mergeWorktree({
         repoRoot: wt.repoRoot,
         worktreePath: wt.worktreePath,
         branch: wt.branch,
+        targetBranch: wt.targetBranch,
         cleanup: true,
       });
       assert.equal(merged.merged, true);
@@ -195,7 +213,12 @@ describe("Git Worktree Sandbox (worktree.mjs)", () => {
       // Test explicit removeWorktree path too
       const wt2 = await createWorktree({ repoCwd: repo, slug: "discard-me" });
       assert.ok(fs.existsSync(wt2.worktreePath));
+      fs.writeFileSync(path.join(wt2.worktreePath, "dirty"), "keep me");
+      await assert.rejects(removeWorktree(wt2), /modified or untracked/);
+      const detached = await mergeWorktree({ ...wt2, targetBranch: null });
+      assert.equal(detached.branchMismatch, true);
       const removed = await removeWorktree({
+        force: true,
         repoRoot: wt2.repoRoot,
         worktreePath: wt2.worktreePath,
         branch: wt2.branch,
@@ -206,4 +229,28 @@ describe("Git Worktree Sandbox (worktree.mjs)", () => {
       fs.rmSync(repo, { recursive: true, force: true });
     }
   });
+});
+
+it("returns the retained branch when safe deletion fails", async t => {
+  const repo = makeTempGitRepo();
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const wt = await createWorktree({ repoCwd: repo, slug: "retain" });
+  execFileSync("git", ["commit", "-qm", "unmerged", "--allow-empty"], { cwd: wt.worktreePath });
+  const result = await removeWorktree(wt);
+  assert.equal(result.removed, true);
+  assert.match(result.branchError, /not fully merged/i);
+  execFileSync("git", ["rev-parse", "--verify", wt.branch], { cwd: repo });
+});
+
+it("rechecks the target after auto-commit changes the main checkout", async t => {
+  const repo = makeTempGitRepo();
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const wt = await createWorktree({ repoCwd: repo, slug: "recheck" });
+  fs.writeFileSync(path.join(wt.worktreePath, "proposed"), "pending");
+  const hook = path.join(repo, ".git", "hooks", "post-commit");
+  fs.writeFileSync(hook, '#!/bin/sh\nunset GIT_INDEX_FILE GIT_DIR GIT_WORK_TREE\ngit -C "' + repo + '" switch -qc other\n', { mode: 0o755 });
+  const result = await mergeWorktree(wt);
+  assert.equal(result.branchMismatch, true);
+  assert.equal(result.currentBranch, "other");
+  assert.equal(fs.existsSync(path.join(repo, "proposed")), false);
 });

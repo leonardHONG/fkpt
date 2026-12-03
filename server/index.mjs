@@ -636,7 +636,9 @@ export const TOOL_DEFINITIONS = [
         },
         force: {
           type: "boolean",
-          default: true,
+          default: false,
+          description:
+            "Force-discard uncommitted changes on remove and force-delete unmerged branch (-D). Defaults to false (safe removal).",
         },
       },
     },

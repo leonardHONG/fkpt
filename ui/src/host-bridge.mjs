@@ -15,6 +15,15 @@ const ToggleAuxPaneResponseSchema = z
   .object({ isError: z.boolean().optional() })
   .passthrough();
 
+function boundedText(text, limit) {
+  if (text.length > limit) throw new Error("内容超过 " + limit + " 字符限制");
+  return text;
+}
+
+function checkSendResult(result) {
+  if (result?.isError || result?.ok === false) throw new Error(result.content?.[0]?.text || "发送失败");
+}
+
 export function createHostBridge() {
   const isSidecar = Boolean(
     typeof window !== "undefined" &&
@@ -80,10 +89,10 @@ export function createHostBridge() {
       },
       async sendMessage(text) {
         if (window.sidecar?.agent?.sendMessage) {
-          await window.sidecar.agent.sendMessage(String(text || ""));
+          checkSendResult(await window.sidecar.agent.sendMessage(text));
           return { ok: true };
         }
-        return { ok: false, unsupported: true };
+        throw new Error("当前视图不支持发送消息");
       },
     };
   }
@@ -126,30 +135,26 @@ export function createHostBridge() {
       const uri = filePath.startsWith("file://")
         ? filePath
         : `file://${filePath.startsWith("/") ? "" : "/"}${filePath}`;
-      try {
-        const res = await app.request(
+      const res = await app.request(
           {
             method: "com.google.antigravity/toggle-aux-pane",
             params: { tabType: "fileView", uri },
           },
           ToggleAuxPaneResponseSchema,
         );
-        return { ok: !res?.isError };
-      } catch {
-        return { ok: false, unsupported: true };
-      }
+      return { ok: !res?.isError };
     },
     async updateModelContext(text) {
       await app.updateModelContext({
-        content: [{ type: "text", text: String(text || "").slice(0, 12000) }],
+        content: [{ type: "text", text: boundedText(text, 12000) }],
       });
       return { ok: true };
     },
     async sendMessage(text) {
-      await app.sendMessage({
+      checkSendResult(await app.sendMessage({
         role: "user",
-        content: [{ type: "text", text: String(text || "").slice(0, 4000) }],
-      });
+        content: [{ type: "text", text: boundedText(text, 4000) }],
+      }));
       return { ok: true };
     },
   };

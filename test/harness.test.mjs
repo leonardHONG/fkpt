@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { HarnessStore, jaccardSimilarity } from "../server/harness.mjs";
+import { HarnessStore, jaccardSimilarity, readHarnessFile } from "../server/harness.mjs";
 import { SupervisorService } from "../server/supervisor-service.mjs";
 
 class MockCodexClient extends EventEmitter {
@@ -426,4 +426,14 @@ describe("SupervisorService + Harness + Quiet Stall & Context Pressure Integrati
       tmp.cleanup();
     }
   });
+});
+
+it("normalizes stored counters and surfaces corrupt stores", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "harness-count-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "store");
+  fs.writeFileSync(file, JSON.stringify({ lessons: ["<img>", -1, "4.8", "Infinity"].map(blockedCount => ({ blockedCount })) }));
+  assert.deepEqual(readHarnessFile(file).lessons.map(l => l.blockedCount), [0, 0, 4, 0]);
+  fs.writeFileSync(file, "{");
+  assert.throws(() => readHarnessFile(file), SyntaxError);
 });

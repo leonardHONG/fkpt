@@ -39,45 +39,60 @@ export function cleanCommandSummary(cmd) {
 /**
  * Split a unified diff into per-file blocks with added/removed counts for collapsible UI.
  */
-export function splitUnifiedDiffByFile(diffText) {
-  if (!diffText || !String(diffText).trim()) return [];
-  const sections = [];
-  let current = null;
+export function unquoteGitPath(raw) {
+  const path = raw.startsWith('"') ? raw.slice(1, -1).replace(
+    /(?:\\[0-7]{3})+|\\(.)/g,
+    (escape, letter) => letter ? ({ t: "\t", n: "\n", r: "\r", b: "\b", f: "\f", v: "\v", a: "\x07" }[letter] ?? letter) :
+      new TextDecoder().decode(Uint8Array.from(escape.match(/[0-7]{3}/g), n => parseInt(n, 8))),
+  ) : raw;
+  return path.replace(/^[ab]\//, "");
+}
 
-  const ensureCurrent = (file) => {
-    current = {
-      file: file || "changes.diff",
-      status: "modified", // modified | added | deleted
-      added: 0,
-      removed: 0,
-      lines: [],
-    };
-    sections.push(current);
-  };
-
-  for (const line of String(diffText).split("\n")) {
-    if (line.startsWith("diff --git ")) {
-      const m = line.match(/^diff --git (?:"?a\/(.+?)"?) (?:"?b\/(.+?)"?)$/);
-      ensureCurrent(m ? m[2] : line.slice(11).trim());
-      current.lines.push(line);
-      continue;
+export function* diffLines(lines) {
+  let oldRemaining = 0;
+  let newRemaining = 0;
+  for (const text of lines) {
+    const header = text.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
+    if (header) {
+      oldRemaining = Number(header[2] ?? 1);
+      newRemaining = Number(header[4] ?? 1);
+      yield { text, type: "hunk" };
+    } else if ((oldRemaining || newRemaining) && /^[ +\-]/.test(text)) {
+      if (!text.startsWith("+")) oldRemaining = Math.max(0, oldRemaining - 1);
+      if (!text.startsWith("-")) newRemaining = Math.max(0, newRemaining - 1);
+      yield { text, type: "body" };
+    } else {
+      const body = /^[+-]/.test(text) && !/^(---|\+\+\+) /.test(text);
+      yield { text, type: body ? "body" : "header" };
     }
-    if (!current) {
-      const m = line.match(/^\+\+\+\s+b\/(.+)$/);
-      ensureCurrent(m ? m[1].trim() : "changes.diff");
-    } else if (current.file === "changes.diff" && line.startsWith("+++ b/")) {
-      current.file = line.slice(6).trim();
-    }
-    if (line === "--- /dev/null" || line.startsWith("new file mode")) {
-      current.status = "added";
-    } else if (line === "+++ /dev/null" || line.startsWith("deleted file mode")) {
-      current.status = "deleted";
-    }
-    if (line.startsWith("+") && !line.startsWith("+++")) current.added += 1;
-    else if (line.startsWith("-") && !line.startsWith("---")) current.removed += 1;
-    current.lines.push(line);
   }
+}
 
+export function splitUnifiedDiffByFile(diffText) {
+  const sections = [];
+  let current;
+  for (const { text, type } of diffLines(String(diffText || "").split("\n"))) {
+    if (!text && !current) continue;
+    const newFile = type === "header" && text.startsWith("diff --git ");
+    if (!current || newFile || (type === "header" && text.startsWith("--- ") && current.lines.some(l => l.startsWith("@@")))) {
+      const match = newFile && text.match(/^diff --git (?:"(?:\\.|[^"\\])*"|a\/.*?) ("(?:\\.|[^"\\])*"|b\/.*)$/);
+      current = { file: match ? unquoteGitPath(match[1]) : "changes.diff", paths: match ? [unquoteGitPath(match[1])] : [], status: "modified", added: 0, removed: 0, lines: [] };
+      sections.push(current);
+    }
+    if (type === "header" && /^(---|\+\+\+) /.test(text)) {
+      const name = text.slice(4).split("\t")[0];
+      if (name === "/dev/null") current.status = text.startsWith("---") ? "added" : "deleted";
+      else {
+        current.file = unquoteGitPath(name);
+        if (!current.paths.includes(current.file)) current.paths.push(current.file);
+      }
+    }
+    if (type === "header" && text.startsWith("new file mode")) current.status = "added";
+    if (type === "header" && text.startsWith("deleted file mode")) current.status = "deleted";
+    if (type === "body" && text.startsWith("+")) current.added++;
+    if (type === "body" && text.startsWith("-")) current.removed++;
+    current.lines.push(text);
+  }
   return sections;
 }
 
@@ -122,6 +137,7 @@ function highlightInlineChangePair(oldText, newText) {
  */
 export function formatCommentLineRange(c) {
   if (!c) return "";
+  if (c.segments?.length) return c.segments.map(formatCommentLineRange).join(", ");
   const start = Number(c.startLine ?? c.line ?? 0);
   const end = Number(c.endLine ?? c.line ?? 0);
   if (!start && !end) return "";
@@ -156,24 +172,16 @@ export function renderGitHubDiffTable(lines = [], options = {}) {
   let newLine = 1;
   let codeRowIdx = 0;
 
-  for (const rawLine of cleanLines) {
-    if (
-      rawLine.startsWith("diff --git ") ||
-      rawLine.startsWith("index ") ||
-      rawLine.startsWith("new file mode") ||
-      rawLine.startsWith("deleted file mode") ||
-      rawLine.startsWith("--- ") ||
-      rawLine.startsWith("+++ ")
-    ) {
-      continue;
-    }
-
+  let hunkIndex = -1;
+  for (const { text: rawLine, type } of diffLines(cleanLines)) {
+    if (type === "header" && !rawLine.startsWith("\\ No newline")) continue;
     if (rawLine.startsWith("@@")) {
       const m = rawLine.match(/^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/);
       if (m) {
         oldLine = Number(m[1]);
         newLine = Number(m[2]);
       }
+      hunkIndex++;
       rows.push({ type: "hunk", text: rawLine });
       continue;
     }
@@ -182,6 +190,7 @@ export function renderGitHubDiffTable(lines = [], options = {}) {
       const num = newLine++;
       rows.push({
         type: "add",
+        hunkIndex,
         rowIdx: codeRowIdx++,
         oldNum: "",
         newNum: num,
@@ -194,6 +203,7 @@ export function renderGitHubDiffTable(lines = [], options = {}) {
       const num = oldLine++;
       rows.push({
         type: "del",
+        hunkIndex,
         rowIdx: codeRowIdx++,
         oldNum: num,
         newNum: "",
@@ -210,6 +220,7 @@ export function renderGitHubDiffTable(lines = [], options = {}) {
       const body = rawLine.startsWith(" ") ? rawLine.slice(1) : rawLine;
       rows.push({
         type: "ctx",
+        hunkIndex,
         rowIdx: codeRowIdx++,
         oldNum: oNum,
         newNum: nNum,
@@ -247,7 +258,7 @@ export function renderGitHubDiffTable(lines = [], options = {}) {
 
   // Index saved comments strictly by (sectionIndex, endRowIdx) with fallback for legacy single-line anchors
   const sectionComments = comments.filter((c) => {
-    if (!c) return false;
+    if (!c || c.file !== file || c.diffHash !== options.diffHash) return false;
     if (c.sectionIndex !== undefined && c.sectionIndex !== null) {
       return Number(c.sectionIndex) === Number(sectionIndex);
     }
@@ -279,7 +290,7 @@ export function renderGitHubDiffTable(lines = [], options = {}) {
 
   // Match active editor strictly to this sectionIndex
   const isActiveInThisSection = Boolean(
-    activeAnchor &&
+    activeAnchor && activeAnchor.file === file && activeAnchor.diffHash === options.diffHash &&
       (activeAnchor.sectionIndex != null
         ? Number(activeAnchor.sectionIndex) === Number(sectionIndex)
         : !file || activeAnchor.file === file),
@@ -415,9 +426,9 @@ export function renderGitHubDiffTable(lines = [], options = {}) {
       r.rowIdx <= activeEndIdx;
     const isRangeEnd = activeEndIdx != null && r.rowIdx === activeEndIdx;
     const codeHtml = r.html !== null ? r.html : esc(r.text);
-    const snippet = String(r.text || "").slice(0, 180);
+    const snippet = r.text;
     const rowDataAttrs = file
-      ? `data-diff-sec="${sectionIndex}" data-diff-row="${r.rowIdx}" data-file="${esc(file)}" data-line="${esc(r.lineNum)}" data-old-line="${esc(r.oldNum)}" data-new-line="${esc(r.newNum)}" data-side="${esc(r.type)}" data-sign="${esc(r.sign.trim())}" data-code="${esc(snippet)}"`
+      ? `data-diff-sec="${sectionIndex}" data-hunk="${r.hunkIndex}" data-diff-row="${r.rowIdx}" data-file="${esc(file)}" data-line="${esc(r.lineNum)}" data-old-line="${esc(r.oldNum)}" data-new-line="${esc(r.newNum)}" data-side="${esc(r.type)}" data-sign="${esc(r.sign.trim())}" data-code="${esc(snippet)}"`
       : "";
     const addBtn = file
       ? `<span class="gh-add-cmt-btn" aria-hidden="true">+</span>`
@@ -470,7 +481,7 @@ export function formatDiffCommentsPrompt(
     const isMultiRange = lo > 0 && hi > lo;
     const isMulti = isMultiRange || rowCount > 1 || rawCode.includes("\n");
     const countNum = rowCount > 1 ? rowCount : isMultiRange ? hi - lo + 1 : 1;
-    const loc = lo > 0 ? (isMultiRange ? `${c.file}:${lo}-${hi}` : `${c.file}:${lo}`) : c.file;
+    const loc = c.segments?.length > 1 ? c.file + ":" + formatCommentLineRange(c) : lo > 0 ? (isMultiRange ? `${c.file}:${lo}-${hi}` : `${c.file}:${lo}`) : c.file;
     const sideLabel =
       c.side === "file"
         ? "整文件"
@@ -486,11 +497,11 @@ export function formatDiffCommentsPrompt(
     if (isMulti && rawCode) {
       lines.push(`${idx + 1}. \`${loc}\`（${sideLabel}）`);
       lines.push("```");
-      lines.push(rawCode.slice(0, 600));
+      lines.push(rawCode);
       lines.push("```");
       lines.push(`   意见：${String(c.body).trim()}`);
     } else {
-      const codeHint = rawCode ? ` \`${rawCode.replaceAll("`", "'").slice(0, 100)}\`` : "";
+      const codeHint = rawCode ? ` \`${rawCode.replaceAll("`", "'")}\`` : "";
       lines.push(`${idx + 1}. \`${loc}\`（${sideLabel}${codeHint}）`);
       lines.push(`   意见：${String(c.body).trim()}`);
     }

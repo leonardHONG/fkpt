@@ -5,10 +5,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { SupervisorService } from "../server/supervisor-service.mjs";
+import { SupervisorService, STANDARD_DELIVERY_OUTPUT_SCHEMA } from "../server/supervisor-service.mjs";
 import {
   analyzeDiffCodeSmells,
   classifyCommandRisk,
+  commandMatchesVerifySpec,
+  isPlanReadOnlyCommand,
   classifyFileChangeRisk,
   isPathAllowed,
   parseUnifiedDiffStats,
@@ -179,7 +181,7 @@ describe("Watchdog risk classifiers & diff parser", () => {
 describe("SupervisorService end-to-end state machine", () => {
   it("auto-approves safe commands/in-scope files in balanced mode and gates dangerous ones", async () => {
     const client = new MockCodexClient();
-    const svc = new SupervisorService({ client, defaultMode: "balanced" });
+    const svc = new SupervisorService({ client, defaultMode: "balanced", runtimeStatePath: null });
 
     await svc.startSession({
       cwd: "/repo",
@@ -241,7 +243,7 @@ describe("SupervisorService end-to-end state machine", () => {
 
   it("handles plan_ready deduplication, ask_supervisor, loop_detected, and shared-daemon thread isolation", async () => {
     const client = new MockCodexClient();
-    const svc = new SupervisorService({ client, defaultMode: "balanced" });
+    const svc = new SupervisorService({ client, defaultMode: "balanced", runtimeStatePath: null });
 
     await svc.startSession({
       cwd: "/repo",
@@ -354,7 +356,7 @@ describe("SupervisorService end-to-end state machine", () => {
 
   it("does NOT interrupt diverse multi-file read-only exploration (8 different files), but auto-brakes when repeating the identical check with unchanged output", async () => {
     const client = new MockCodexClient();
-    const svc = new SupervisorService({ client, defaultMode: "balanced" });
+    const svc = new SupervisorService({ client, defaultMode: "balanced", runtimeStatePath: null });
 
     await svc.startSession({ cwd: "/repo", mode: "balanced", heartbeatSec: 180 });
     await svc.dispatch({ threadId: "thr_1", prompt: "Review codebase" });
@@ -421,7 +423,7 @@ describe("SupervisorService end-to-end state machine", () => {
 
   it("wakes immediately on live diff code_smell", async () => {
     const client = new MockCodexClient();
-    const svc = new SupervisorService({ client, defaultMode: "balanced" });
+    const svc = new SupervisorService({ client, defaultMode: "balanced", runtimeStatePath: null });
 
     await svc.startSession({ cwd: "/repo", mode: "balanced", heartbeatSec: 180 });
     await svc.dispatch({ threadId: "thr_1", prompt: "Fix service" });
@@ -490,7 +492,7 @@ describe("SupervisorService end-to-end state machine", () => {
       return {};
     });
 
-    const svc = new SupervisorService({ client, defaultMode: "balanced" });
+    const svc = new SupervisorService({ client, defaultMode: "balanced", runtimeStatePath: null });
 
     // 1. Attach to already-running thread -> monitor MUST hydrate activeTurnId & inProgress!
     const attached = await svc.startSession({
@@ -533,7 +535,7 @@ describe("SupervisorService end-to-end state machine", () => {
 
   it("codex_steer interrupts active exec commands immediately by default and supports opt-in strategy='queue' plus Watchdog auto-brake", async () => {
     const client = new MockCodexClient();
-    const svc = new SupervisorService({ client, defaultMode: "balanced" });
+    const svc = new SupervisorService({ client, defaultMode: "balanced", runtimeStatePath: null });
 
     await svc.startSession({ cwd: "/repo", mode: "balanced", heartbeatSec: 180 });
     await svc.dispatch({ threadId: "thr_1", prompt: "Run benchmark" });
@@ -654,7 +656,7 @@ describe("SupervisorService end-to-end state machine", () => {
       ],
     }));
 
-    const svc = new SupervisorService({ client, defaultMode: "balanced" });
+    const svc = new SupervisorService({ client, defaultMode: "balanced", runtimeStatePath: null });
     const snap = await svc.getMonitorSnapshot();
     assert.equal(snap.daemon.connected, true);
     assert.equal(snap.threads.length, 1);
@@ -704,7 +706,7 @@ describe("SupervisorService end-to-end state machine", () => {
       turn: { id: "turn_init_1", status: "inProgress" },
     }));
 
-    const svc = new SupervisorService({ client, defaultMode: "balanced" });
+    const svc = new SupervisorService({ client, defaultMode: "balanced", runtimeStatePath: null });
     const res = await svc.executeUiAction({
       action: "create_session",
       cwd: "/repo-new",
@@ -792,7 +794,7 @@ describe("SupervisorService end-to-end state machine", () => {
       turn: { id: "turn_fork_1", status: "inProgress" },
     }));
 
-    const svc = new SupervisorService({ client, defaultMode: "balanced" });
+    const svc = new SupervisorService({ client, defaultMode: "balanced", runtimeStatePath: null });
 
     // 1. Before any write attempt, Desktop passive thread is flagged desktopOwned=true
     const snapBefore = await svc.getMonitorSnapshot({ threadId: "thr_desk" });
@@ -1173,7 +1175,7 @@ describe("SupervisorService end-to-end state machine", () => {
       params: { threadId: "thr_gate", turn: { id: "turn_g_5", status: "completed", items: [] } },
     });
     const exhaustDigest = await wExhaust;
-    assert.equal(exhaustDigest.wakeReason, "turn_completed");
+    assert.equal(exhaustDigest.wakeReason, "turn_failed");
     assert.equal(exhaustDigest.completionGate.passed, false);
     assert.equal(exhaustDigest.completionGate.retriesExhausted, true);
     assert.deepEqual(exhaustDigest.completionGate.missingCommands, ["npm run lint"]);
@@ -1472,6 +1474,12 @@ describe("P0 & P1 architecture regression suite", () => {
     });
     assert.equal(client.serverResponses.length, 0, "mutating command must be held while plan is unapproved");
 
+    const monitor = svc.monitors.get(sess.threadId);
+    for (const pending of monitor.pendingRequests.values()) {
+      await assert.rejects(svc.respond({ requestId: pending.requestId, decision: "accept" }), /Plan approval required/);
+      assert.ok(monitor.pendingRequests.has(pending.requestId));
+    }
+
     // Read-only inspection command is still allowed so Codex can explore before submitting a plan
     client.emit("serverRequest", {
       id: 303,
@@ -1595,7 +1603,9 @@ describe("P0 & P1 architecture regression suite", () => {
     client.rpcHandlers.set("turn/interrupt", () => {
       throw new Error("socket write failed");
     });
-    await svc._fireAutoInterrupt(mon, { type: "loop_detected" }, "turn_1");
+    mon.autoInterruptInFlightTurnId = "turn_1";
+    await svc._fireAutoInterrupt(sess.threadId, "turn_1");
+    assert.equal(mon.events.at(-1).type, "watchdog_auto_interrupt_failed");
     assert.equal(mon.autoInterruptInFlightTurnId, null);
     assert.equal(mon.autoInterruptedTurnId, null);
   });
@@ -1628,6 +1638,8 @@ describe("P0 & P1 architecture regression suite", () => {
     );
     assert.equal(svc.requestIndex.get(req601.requestId), sess.threadId);
     assert.equal(svc.monitors.get(sess.threadId).pendingRequests.has(req601.requestId), true);
+    await assert.rejects(() => svc._cancelPendingRequest(svc.monitors.get(sess.threadId), req601.requestId, req601), /broken pipe/);
+    assert.ok(svc.requestIndex.has(req601.requestId));
     client.respondServerRequest = origRespond;
 
     // Simulate client disconnect -> stale pending request invalidated and removed from requestIndex
@@ -1709,7 +1721,10 @@ describe("P0 & P1 architecture regression suite", () => {
     }
   });
 
-  it("P1-10 & P1-11 & 120s heartbeat: idempotent re-attach, fork completion gate wiring, bounded command index, and 120s default heartbeat", async () => {
+  it("P1-10 & P1-11 & 120s heartbeat: idempotent re-attach, fork completion gate wiring, bounded command index, and 120s default heartbeat", async (t) => {
+    const prev = process.env.CODEX_SUPERVISOR_HEARTBEAT_SEC;
+    delete process.env.CODEX_SUPERVISOR_HEARTBEAT_SEC;
+    t.after(() => { if (prev !== undefined) process.env.CODEX_SUPERVISOR_HEARTBEAT_SEC = prev; });
     const client = new MockCodexClient();
     client.rpcHandlers.set("thread/resume", (params) => ({
       thread: { id: params.threadId, cwd: "/repo" },
@@ -1722,13 +1737,21 @@ describe("P0 & P1 architecture regression suite", () => {
     const svc = new SupervisorService({ client, runtimeStatePath: null });
     assert.equal(svc.defaultHeartbeatSec, 120);
 
-    const s1 = await svc.startSession({ cwd: "/repo", verifyCommands: ["npm test"] });
+    const policy = { mode: "strict", sandbox: "read-only", approvalPolicy: "never", stallSec: 77, autoCompact: true,
+      allowedPaths: ["src"], verifyCommands: ["npm test"], maxVerifyRetries: 0, structuredDelivery: true, model: "custom", effort: "high" };
+    const s1 = await svc.startSession({ cwd: "/repo", ...policy });
     const mon1 = svc.monitors.get(s1.threadId);
     assert.equal(mon1.heartbeatSec, 120);
     mon1.turnSnapshots.set("turn_keep", { treeSha: "abc123" });
 
     // P1-10: Re-attaching the same threadId must reuse existing monitor without dropping snapshots
-    await svc.startSession({ threadId: s1.threadId, cwd: "/repo" });
+    await svc.startSession({ threadId: s1.threadId });
+    for (const [key, value] of Object.entries(policy)) assert.deepEqual(mon1[key], value, key);
+    const resume = client.requests.find(r => r.method === "thread/resume").params;
+    assert.equal(resume.approvalPolicy, "never");
+    assert.equal(resume.sandbox, policy.sandbox);
+    assert.equal(resume.config.model_reasoning_effort, policy.effort);
+    assert.equal(resume.model, policy.model);
     assert.strictEqual(svc.monitors.get(s1.threadId), mon1);
     assert.equal(mon1.turnSnapshots.get("turn_keep").treeSha, "abc123");
 
@@ -1918,4 +1941,85 @@ describe("P0 & P1 architecture regression suite", () => {
     assert.equal(snapPush.accountQuota.primary.remainingPercent, 60);
     assert.equal(snapPush.accountQuota.credits.balanceNumber, 62100);
   });
+});
+
+it("upgrades the corresponding synthetic message in place on repeated item completion", () => {
+  const monitor = new ThreadMonitor({ threadId: "t" });
+  monitor.recordUserMessage("first", "turn");
+  monitor.recordUserMessage("next", "turn");
+  const original = monitor.conversationMessages[0];
+  const item = { id: "real", type: "userMessage", content: [{ type: "text", text: "first" }] };
+  for (let i = 0; i < 2; i++) monitor.handleNotification("item/completed", { turnId: "turn", item });
+  assert.equal(monitor.conversationMessages.length, 2);
+  assert.equal(monitor.conversationMessages[0], original);
+  assert.equal(original.id, "real");
+});
+
+it("uses only the reverted turns and counts header-like hunk body lines", () => {
+  const mon = new ThreadMonitor({ threadId: "t", cwd: "/repo" });
+  for (const turn of ["early", "target", "later"]) {
+    mon.resetTurnTelemetry(turn);
+    mon.recordTouchedFiles([turn], turn);
+  }
+  mon.diffStats.files = ["foreign"];
+  assert.deepEqual(mon.getTouchedFilesForTurn("target"), ["/repo/target", "/repo/later"]);
+  assert.deepEqual(mon.getTouchedFilesForTurn("unknown"), []);
+  const stats = parseUnifiedDiffStats("--- a/file\n+++ b/file\n@@ -1 +1 @@\n--- old\n+++ notes.txt");
+  assert.deepEqual(stats, { files: ["file"], addedLines: 1, removedLines: 1, totalChangedLines: 2 });
+});
+
+it("reports unavailable baselines, exhausted verification, quota errors and running worktree actions", async () => {
+  const client = new MockCodexClient();
+  const svc = new SupervisorService({ client, runtimeStatePath: null });
+  const { threadId } = await svc.startSession({ cwd: "/repo", verifyCommands: ["npm test"], maxVerifyRetries: 0 });
+  const mon = svc.monitors.get(threadId);
+  mon.worktreeInfo = { worktreePath: "/missing" };
+  mon.resetTurnTelemetry("turn");
+  for (const action of ["merge", "remove"]) await assert.rejects(svc.manageWorktree({ threadId, action, force: true }), /running turn/);
+  mon.handleNotification("turn/completed", { turn: { id: "turn", status: "completed" } });
+  assert.equal(mon.turnStatus, "failed");
+  assert.equal(mon.unackedTriggers.at(-1).reason, "turn_failed");
+  await assert.rejects(svc.handoffSession({ threadId }), /snapshot/);
+  assert.ok(svc.monitors.has(threadId));
+  assert.equal(svc._normalizeAccountQuota({ rateLimits: { primary: {} } }), null);
+  assert.equal(svc._normalizeAccountQuota({ rateLimitsByLimitId: { other: { secondary: { usedPercent: 13 } } } }).extraLimits[0].secondary.remainingPercent, 87);
+  client.rpcHandlers.set("account/rateLimits/read", () => { throw new Error("offline"); });
+  svc._accountQuotaCache.data = { available: true };
+  await assert.rejects(svc._getAccountQuota({ force: true }), /offline/);
+  for (const op of [">", ">>", "|", "&&", ";", "$(", String.fromCharCode(96)]) assert.equal(isPlanReadOnlyCommand("ls " + op + " file"), false);
+  assert.equal(commandMatchesVerifySpec("npm test || true", "npm test"), false);
+  const checkSchema = schema => {
+    if (schema.properties) {
+      assert.deepEqual(schema.required.toSorted(), Object.keys(schema.properties).sort());
+      Object.values(schema.properties).forEach(checkSchema);
+    }
+    if (schema.items) checkSchema(schema.items);
+  };
+  checkSchema(STANDARD_DELIVERY_OUTPUT_SCHEMA);
+});
+
+it("dispatch cwd overrides constrain both revert and handoff to the shared repo write set", async t => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "rollback-identity-"));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  execFileSync("git", ["init", "-q"], { cwd: repo });
+  execFileSync("git", ["-c", "user.name=Tester", "-c", "user.email=t@example.com", "commit", "--allow-empty", "-qm", "init"], { cwd: repo });
+  const client = new MockCodexClient();
+  const svc = new SupervisorService({ client, runtimeStatePath: null });
+  const { threadId } = await svc.startSession({ cwd: repo, worktree: true });
+  const { turnId } = await svc.dispatch({ threadId, cwd: repo, prompt: "create note" });
+  const mon = svc.monitors.get(threadId);
+  fs.writeFileSync(path.join(repo, "note"), "mine");
+  mon.handleNotification("item/completed", { turnId, item: { id: "f", type: "fileChange", changes: [{ path: "note" }] } });
+  mon.handleNotification("turn/completed", { turn: { id: turnId, status: "completed" } });
+  fs.writeFileSync(path.join(repo, "note"), "other");
+  fs.writeFileSync(path.join(repo, "sibling"), "keep");
+  await assert.rejects(svc.handoffSession({ threadId }), /Conflicting workspace paths: note/);
+  const rejected = await svc.revert({ threadId, restoreFiles: true });
+  assert.deepEqual(rejected.conflicts, ["note"]);
+  assert.equal(client.requests.some(r => r.method === "thread/revert"), false);
+  fs.writeFileSync(path.join(repo, "note"), "mine");
+  const restored = await svc.revert({ threadId, restoreFiles: true });
+  assert.equal(restored.filesRestored.mode, "scoped");
+  assert.ok(fs.existsSync(path.join(repo, "sibling")));
+  assert.equal(fs.existsSync(path.join(repo, "note")), false);
 });

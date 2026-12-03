@@ -16,25 +16,22 @@ async function runGit(args, cwd) {
 
 async function getCurrentBranch(repoRoot) {
   try {
-    const res = await runGit(["symbolic-ref", "--short", "HEAD"], repoRoot);
+    const res = await runGit(["symbolic-ref", "-q", "--short", "HEAD"], repoRoot);
     return res.stdout.trim() || null;
-  } catch {
+  } catch (err) {
+    if (err.code !== 1) throw err;
     return null;
   }
 }
 
 async function detectInProgressGitOp(repoRoot) {
+  const { stdout } = await runGit(["rev-parse", "--absolute-git-dir"], repoRoot);
   for (const [ref, kind] of [
-    ["MERGE_HEAD", "merge"],
-    ["CHERRY_PICK_HEAD", "cherry-pick"],
-    ["REBASE_HEAD", "rebase"],
+    ["MERGE_HEAD", "merge"], ["CHERRY_PICK_HEAD", "cherry-pick"],
+    ["rebase-merge", "rebase"], ["rebase-apply", "rebase"], ["REBASE_HEAD", "rebase"],
+    ["REVERT_HEAD", "revert"], ["sequencer", "sequencer"], ["BISECT_START", "bisect"],
   ]) {
-    try {
-      await runGit(["rev-parse", "-q", "--verify", ref], repoRoot);
-      return { inProgress: true, kind, ref };
-    } catch {
-      // Not present
-    }
+    if (fs.existsSync(path.join(stdout.trim(), ref))) return { inProgress: true, kind, ref };
   }
   return { inProgress: false, kind: null, ref: null };
 }
@@ -50,22 +47,18 @@ export function slugifyWorktreeName(rawName) {
 }
 
 async function ensureWorktreeExcluded(repoRoot) {
-  try {
-    const commonDirRes = await runGit(["rev-parse", "--git-common-dir"], repoRoot);
-    const commonDir = path.resolve(repoRoot, commonDirRes.stdout.trim());
-    const infoDir = path.join(commonDir, "info");
-    const excludePath = path.join(infoDir, "exclude");
-    fs.mkdirSync(infoDir, { recursive: true });
-    const current = fs.existsSync(excludePath)
-      ? fs.readFileSync(excludePath, "utf8")
-      : "";
-    const rule = ".codex-supervisor/worktrees/";
-    if (!current.split("\n").some((line) => line.trim() === rule)) {
-      const prefix = current.endsWith("\n") || current === "" ? "" : "\n";
-      fs.appendFileSync(excludePath, `${prefix}${rule}\n`, "utf8");
-    }
-  } catch {
-    // Non-fatal
+  const commonDirRes = await runGit(["rev-parse", "--git-common-dir"], repoRoot);
+  const commonDir = path.resolve(repoRoot, commonDirRes.stdout.trim());
+  const infoDir = path.join(commonDir, "info");
+  const excludePath = path.join(infoDir, "exclude");
+  fs.mkdirSync(infoDir, { recursive: true });
+  const current = fs.existsSync(excludePath)
+    ? fs.readFileSync(excludePath, "utf8")
+    : "";
+  const rule = ".codex-supervisor/worktrees/";
+  if (!current.split("\n").some((line) => line.trim() === rule)) {
+    const prefix = current.endsWith("\n") || current === "" ? "" : "\n";
+    fs.appendFileSync(excludePath, `${prefix}${rule}\n`, "utf8");
   }
 }
 
@@ -141,11 +134,9 @@ export async function inspectWorktreeDiff({
   const ref = baseSha || baseRef || "HEAD";
   const [statusRes, logRes, statRes, diffRes] = await Promise.all([
     runGit(["status", "--short"], worktreePath),
-    runGit(["log", "--oneline", `${ref}..HEAD`], worktreePath).catch(() => ({
-      stdout: "",
-    })),
-    runGit(["diff", "--stat", ref], worktreePath).catch(() => ({ stdout: "" })),
-    runGit(["diff", ref], worktreePath).catch(() => ({ stdout: "" })),
+    runGit(["log", "--oneline", `${ref}..HEAD`], worktreePath),
+    runGit(["diff", "--stat", ref], worktreePath),
+    runGit(["diff", ref], worktreePath),
   ]);
 
   const dirtyFiles = statusRes.stdout
@@ -167,7 +158,38 @@ export async function inspectWorktreeDiff({
   };
 }
 
-export async function mergeWorktree({
+const mergeLocks = new Map();
+
+export async function mergeWorktree(options) {
+  if (!options?.repoRoot || !options.branch) throw new Error("repoRoot and branch are required to merge a worktree");
+  const root = fs.realpathSync(options.repoRoot);
+  while (mergeLocks.has(root)) await mergeLocks.get(root);
+  let release;
+  mergeLocks.set(root, new Promise(resolve => { release = resolve; }));
+  try {
+    const { stdout } = await runGit(["rev-parse", "--absolute-git-dir"], root);
+    const lock = path.join(stdout.trim(), "codex-supervisor-merge.lock");
+    let fd;
+    try {
+      fd = fs.openSync(lock, "wx");
+    } catch (err) {
+      if (err.code !== "EEXIST") throw err;
+      throw new Error("Merge lock exists at " + lock + ". Verify the owner before manual cleanup: " + fs.readFileSync(lock, "utf8"));
+    }
+    try {
+      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, branch: options.branch, ts: Date.now() }));
+      return await mergeLocked(options);
+    } finally {
+      fs.closeSync(fd);
+      fs.unlinkSync(lock);
+    }
+  } finally {
+    mergeLocks.delete(root);
+    release();
+  }
+}
+
+async function mergeLocked({
   repoRoot,
   worktreePath,
   branch,
@@ -177,34 +199,35 @@ export async function mergeWorktree({
   autoCommitDirty = true,
   cleanup = true,
 } = {}) {
-  if (!repoRoot || !branch) {
-    throw new Error("repoRoot and branch are required to merge a worktree");
-  }
+  let currentBranch;
+  const checkTarget = async () => {
+    // P0-3 Guard 1: NEVER run merge or merge --abort if the main repo already has an in-progress git operation!
+    const existingOp = await detectInProgressGitOp(repoRoot);
+    if (existingOp.inProgress) {
+      return {
+        merged: false,
+        preExistingMerge: true,
+        inProgressOp: existingOp.kind,
+        branch,
+        error: `Main repository already has an in-progress git ${existingOp.kind} (${existingOp.ref}). Finish or abort it first; worktree merge refused without altering your repo state.`,
+      };
+    }
 
-  // P0-3 Guard 1: NEVER run merge or merge --abort if the main repo already has an in-progress git operation!
-  const existingOp = await detectInProgressGitOp(repoRoot);
-  if (existingOp.inProgress) {
-    return {
-      merged: false,
-      preExistingMerge: true,
-      inProgressOp: existingOp.kind,
-      branch,
-      error: `Main repository already has an in-progress git ${existingOp.kind} (${existingOp.ref}). Finish or abort it first; worktree merge refused without altering your repo state.`,
-    };
-  }
-
-  // P0-3 Guard 2: Verify main worktree is still on the expected integration branch
-  const currentBranch = await getCurrentBranch(repoRoot);
-  if (targetBranch && !allowBranchMismatch && currentBranch !== targetBranch) {
-    return {
-      merged: false,
-      branchMismatch: true,
-      expectedBranch: targetBranch,
-      currentBranch,
-      branch,
-      error: `Target branch mismatch: worktree was created from "${targetBranch}", but main checkout is currently on "${currentBranch || "(detached HEAD)"}". Switch back to "${targetBranch}" or pass allowBranchMismatch=true.`,
-    };
-  }
+    // P0-3 Guard 2: Verify main worktree is still on the expected integration branch
+    currentBranch = await getCurrentBranch(repoRoot);
+    if (!allowBranchMismatch && (!targetBranch || currentBranch !== targetBranch)) {
+      return {
+        merged: false,
+        branchMismatch: true,
+        expectedBranch: targetBranch,
+        currentBranch,
+        branch,
+        error: `Target branch mismatch: worktree was created from "${targetBranch}", but main checkout is currently on "${currentBranch || "(detached HEAD)"}". Switch back to "${targetBranch}" or pass allowBranchMismatch=true.`,
+      };
+    }
+  };
+  const initialError = await checkTarget();
+  if (initialError) return initialError;
 
   let committedDirty = false;
   if (worktreePath && fs.existsSync(worktreePath)) {
@@ -227,6 +250,8 @@ export async function mergeWorktree({
     }
   }
 
+  const targetError = await checkTarget();
+  if (targetError) return targetError;
   try {
     await runGit(
       ["merge", "--no-ff", "-m", commitMessage || `Merge ${branch}`, branch],
@@ -263,12 +288,14 @@ export async function mergeWorktree({
   }
 
   let cleanedUp = false;
+  let cleanupError = null;
   if (cleanup) {
     try {
-      await removeWorktree({ repoRoot, worktreePath, branch, force: true });
-      cleanedUp = true;
-    } catch {
-      cleanedUp = false;
+      const result = await removeWorktree({ repoRoot, worktreePath, branch });
+      cleanupError = result.branchError;
+      cleanedUp = !cleanupError;
+    } catch (err) {
+      cleanupError = err.message;
     }
   }
 
@@ -278,6 +305,7 @@ export async function mergeWorktree({
     targetBranch: currentBranch,
     committedDirty,
     cleanedUp,
+    cleanupError,
   };
 }
 
@@ -285,20 +313,26 @@ export async function removeWorktree({
   repoRoot,
   worktreePath,
   branch = null,
-  force = true,
+  force = false,
 } = {}) {
   if (!repoRoot) throw new Error("repoRoot is required to remove a worktree");
   if (worktreePath && fs.existsSync(worktreePath)) {
     const args = ["worktree", "remove"];
-    if (force) args.push("--force");
+    if (force === true) args.push("--force");
     args.push(worktreePath);
     await runGit(args, repoRoot);
   }
+  let branchError = null;
   if (branch) {
-    await runGit(["branch", force ? "-D" : "-d", branch], repoRoot).catch(() => {});
+    try {
+      await runGit(["branch", force === true ? "-D" : "-d", branch], repoRoot);
+    } catch (err) {
+      branchError = err.message;
+    }
   }
   return {
     removed: true,
+    branchError,
     worktreePath,
     branch,
   };

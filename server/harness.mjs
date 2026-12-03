@@ -44,20 +44,13 @@ export function readHarnessFile(filePath) {
   if (!filePath || !fs.existsSync(filePath)) {
     return emptyStore();
   }
-  try {
-    const raw = fs.readFileSync(filePath, "utf8");
-    const parsed = JSON.parse(raw);
-    if (!parsed || !Array.isArray(parsed.lessons)) {
-      return emptyStore();
-    }
-    return {
-      version: parsed.version || HARNESS_VERSION,
-      updatedAt: parsed.updatedAt || new Date().toISOString(),
-      lessons: parsed.lessons,
-    };
-  } catch {
-    return emptyStore();
-  }
+  const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+  if (!Array.isArray(parsed?.lessons)) throw new Error("Invalid harness lessons in " + filePath);
+  const lessons = parsed.lessons.map(lesson => {
+    const count = Number(lesson.blockedCount);
+    return { ...lesson, blockedCount: Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0 };
+  });
+  return { version: parsed.version || HARNESS_VERSION, updatedAt: parsed.updatedAt, lessons };
 }
 
 export function writeHarnessFile(filePath, store) {
@@ -212,13 +205,7 @@ export function detectWorkspaceStackTags(cwd) {
   const resolved = path.resolve(cwd);
   const tags = [];
   const check = (rel, addTags) => {
-    try {
-      if (fs.existsSync(path.join(resolved, rel))) {
-        tags.push(...addTags);
-      }
-    } catch {
-      // ignore fs access errors
-    }
+    if (fs.existsSync(path.join(resolved, rel))) tags.push(...addTags);
   };
   check("package.json", ["node", "javascript", "js", "npm"]);
   check("tsconfig.json", ["typescript", "ts"]);

@@ -1,3 +1,6 @@
+import { capturePathFingerprint } from "./git-snapshot.mjs";
+import { splitUnifiedDiffByFile, diffLines } from "../ui/src/formatters.mjs";
+export { unquoteGitPath } from "../ui/src/formatters.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -38,13 +41,8 @@ export function resolveSafeRealPath(targetPath) {
   const tail = [];
   let cursor = resolved;
   while (true) {
-    try {
-      if (fs.existsSync(cursor)) {
-        const real = fs.realpathSync(cursor);
-        return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
-      }
-    } catch {
-      return resolved;
+    if (fs.lstatSync(cursor, { throwIfNoEntry: false })) {
+      return path.join(fs.realpathSync(cursor), ...tail.reverse());
     }
     const parent = path.dirname(cursor);
     if (parent === cursor) {
@@ -152,21 +150,13 @@ export function classifyCommandRisk({
     }
   }
   for (const pat of extraDangerousPatterns) {
-    try {
-      if (new RegExp(pat, "i").test(boundedCmd)) {
-        reasons.push(`custom_pattern:${pat}`);
-      }
-    } catch {
-      // Ignore invalid user regex
+    if (new RegExp(pat, "i").test(boundedCmd)) {
+      reasons.push(`custom_pattern:${pat}`);
     }
   }
   for (const g of harnessCommandGuards) {
-    try {
-      if (g?.pattern && new RegExp(g.pattern, "i").test(boundedCmd)) {
-        reasons.push(`harness_guard:${g.lessonId}:${g.rule}`);
-      }
-    } catch {
-      // Ignore invalid harness regex
+    if (g?.pattern && new RegExp(g.pattern, "i").test(boundedCmd)) {
+      reasons.push(`harness_guard:${g.lessonId}:${g.rule}`);
     }
   }
 
@@ -221,88 +211,26 @@ export function classifyFileChangeRisk({
   };
 }
 
-export function unquoteGitPath(rawPath) {
-  let s = String(rawPath || "").trim();
-  if (!s) return "";
-  if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
-    const inner = s.slice(1, -1);
-    const bytes = [];
-    for (let i = 0; i < inner.length; i += 1) {
-      if (inner[i] === "\\" && i + 1 < inner.length) {
-        const oct = inner.slice(i + 1, i + 4);
-        if (/^[0-7]{3}$/.test(oct)) {
-          bytes.push(parseInt(oct, 8));
-          i += 3;
-          continue;
-        }
-        const next = inner[i + 1];
-        i += 1;
-        if (next === "t") bytes.push(9);
-        else if (next === "n") bytes.push(10);
-        else if (next === "r") bytes.push(13);
-        else bytes.push(...Buffer.from(next, "utf8"));
-      } else {
-        bytes.push(...Buffer.from(inner[i], "utf8"));
-      }
-    }
-    s = Buffer.from(bytes).toString("utf8");
-  }
-  if (s.startsWith("a/") || s.startsWith("b/")) {
-    return s.slice(2);
-  }
-  return s;
-}
-
-function parseDiffHeaderFile(line) {
-  if (line.startsWith("+++ ")) {
-    const rest = line.slice(4).trim();
-    if (!rest || rest === "/dev/null") return null;
-    return unquoteGitPath(rest);
-  }
-  if (line.startsWith("diff --git ")) {
-    const rest = line.slice("diff --git ".length).trim();
-    // Handle quoted or unquoted `a/... b/...`
-    const quotedMatch = rest.match(/^("(?:\\.|[^"\\])+"|\S+)\s+("(?:\\.|[^"\\])+"|\S+)$/);
-    if (quotedMatch) {
-      return unquoteGitPath(quotedMatch[2]);
-    }
-    const plainMatch = rest.match(/^a\/(.+?)\s+b\/(.+)$/);
-    if (plainMatch) {
-      return unquoteGitPath(plainMatch[2]);
-    }
-  }
-  return null;
-}
-
 export function parseUnifiedDiffStats(diffText) {
-  if (!diffText) {
-    return { files: [], addedLines: 0, removedLines: 0, totalChangedLines: 0 };
-  }
-  const files = new Set();
-  let addedLines = 0;
-  let removedLines = 0;
-
-  for (const line of diffText.split("\n")) {
-    if (line.startsWith("+++ ") || line.startsWith("diff --git ")) {
-      const parsed = parseDiffHeaderFile(line);
-      if (parsed) files.add(parsed);
-    } else if (line.startsWith("+") && !line.startsWith("+++")) {
-      addedLines += 1;
-    } else if (line.startsWith("-") && !line.startsWith("---")) {
-      removedLines += 1;
-    }
-  }
-
-  return {
-    files: [...files],
-    addedLines,
-    removedLines,
-    totalChangedLines: addedLines + removedLines,
-  };
+  const sections = splitUnifiedDiffByFile(diffText);
+  const addedLines = sections.reduce((n, section) => n + section.added, 0);
+  const removedLines = sections.reduce((n, section) => n + section.removed, 0);
+  return { files: [...new Set(sections.flatMap(s => s.paths))], addedLines, removedLines, totalChangedLines: addedLines + removedLines };
 }
 
 const READ_ONLY_CHECK_CMD_RE =
   /^\s*(ls|pwd|cat|head|tail|wc|stat|file|tree|find|rg|grep|ag|fd|git\s+(status|diff|log|show|branch|rev-parse))\b/;
+
+export function isPlanReadOnlyCommand(command) {
+  const cmd = stripShellWrapper(command);
+  if (/[\r\n]/.test(String(command)) || !/^[\w\s./:*?=@,+-]+$/u.test(cmd)) return false;
+  const [tool, ...args] = cmd.split(/\s+/);
+  if (tool === "git" && !["status", "diff", "log", "show", "rev-parse", "branch"].includes(args.shift())) return false;
+  if (!["ls", "pwd", "cat", "head", "tail", "wc", "rg", "grep", "git"].includes(tool)) return false;
+  if (/^git branch(?:\s|$)/.test(cmd)) return /^git branch(?: --(?:show-current|list))?$/.test(cmd);
+  return args.every(arg => !arg.startsWith("-") ||
+    /^(?:--|-[alnhsribu0-9]+|--(?:short|stat|oneline|name-only|show-toplevel|show-current|files|line-number|no-color))$/.test(arg));
+}
 
 const TEST_FILE_PATH_RE =
   /(^|\/)(__tests__|tests?|spec)\/|\.(test|spec)\.[cm]?[jt]sx?$|(^|\/)test_[^/]+\.py$|_test\.(go|py|rs|ts|js)$/i;
@@ -330,14 +258,10 @@ export function computeDiffHash(diffText) {
 export function analyzeDiffCodeSmells(diffText, { harnessDiffGuards = [] } = {}) {
   if (!diffText) return [];
   const added = [];
-  let currentFile = null;
 
-  for (const line of diffText.split("\n")) {
-    if (line.startsWith("+++ ")) {
-      const parsed = parseDiffHeaderFile(line);
-      if (parsed) currentFile = parsed;
-    } else if (line.startsWith("+") && !line.startsWith("+++")) {
-      added.push({ file: currentFile, text: line.slice(1) });
+  for (const section of splitUnifiedDiffByFile(diffText)) {
+    for (const { text, type } of diffLines(section.lines)) {
+      if (type === "body" && text.startsWith("+")) added.push({ file: section.file, text: text.slice(1) });
     }
   }
 
@@ -416,24 +340,20 @@ export function analyzeDiffCodeSmells(diffText, { harnessDiffGuards = [] } = {})
   // 5. Harness 2.0 custom forbidDiffRegex guards (enforced across ALL files, input-bounded)
   for (const guard of harnessDiffGuards || []) {
     if (!guard?.pattern) continue;
-    try {
-      const re = new RegExp(guard.pattern, "i");
-      const matches = added.filter((a) => re.test(a.text.slice(0, 2000)));
-      if (matches.length > 0) {
-        smells.push({
-          smell: `harness_diff_guard:${guard.lessonId || guard.pattern}`,
-          lessonId: guard.lessonId || null,
-          rule: guard.rule || null,
-          pattern: guard.pattern,
-          count: matches.length,
-          samples: matches
-            .slice(0, 3)
-            .map((m) => `${m.file || "?"}: ${m.text.trim().slice(0, 100)}`),
-          message: `Matched Harness forbidDiffRegex (${guard.pattern}): ${guard.rule || "forbidden diff pattern"}`,
-        });
-      }
-    } catch {
-      // Ignore invalid regex
+    const re = new RegExp(guard.pattern, "i");
+    const matches = added.filter((a) => re.test(a.text.slice(0, 2000)));
+    if (matches.length > 0) {
+      smells.push({
+        smell: `harness_diff_guard:${guard.lessonId || guard.pattern}`,
+        lessonId: guard.lessonId || null,
+        rule: guard.rule || null,
+        pattern: guard.pattern,
+        count: matches.length,
+        samples: matches
+          .slice(0, 3)
+          .map((m) => `${m.file || "?"}: ${m.text.trim().slice(0, 100)}`),
+        message: `Matched Harness forbidDiffRegex (${guard.pattern}): ${guard.rule || "forbidden diff pattern"}`,
+      });
     }
   }
 
@@ -476,18 +396,9 @@ export function commandMatchesVerifySpec(executedCmd, spec) {
   const cleanExec = stripShellWrapper(executedCmd);
   if (!cleanExec) return false;
 
-  // Check whole command and individual shell pipeline/chain segments (never arbitrary echo substrings!)
-  const segments = cleanExec
-    .split(/\s*(?:&&|\|\||;|\|)\s*/)
-    .map((seg) => stripLeadingEnvAssignments(seg))
-    .filter(Boolean);
-
-  for (const seg of segments) {
-    if (seg === cleanSpec) return true;
-    // Allow trailing CLI flags/args (e.g. `npm test -- --runInBand`) at a word/space boundary
-    if (seg.startsWith(cleanSpec + " ")) return true;
-  }
-  return false;
+  const command = stripLeadingEnvAssignments(cleanExec);
+  if (command === cleanSpec) return true;
+  return !/[;&|<>\x60$()\r\n]/.test(String(executedCmd)) && command.startsWith(cleanSpec + " ");
 }
 
 export function tryParseStructuredDelivery(text) {
@@ -628,7 +539,8 @@ export class ThreadMonitor {
     this.lastFileChangeSeq = 0;
     this.verifyResultsByCmd = new Map(); // spec -> { passed, exitCode, seq, cwd }
     this.touchedFiles = new Set(); // files modified during this session
-    this.touchedFilesByTurn = new Map(); // turnId -> Set<string>
+    this.turnWorkspaces = new Map();
+    this.touchedFilesByTurn = new Map(); // turnId -> Map<absolute path, last observed fingerprint>
     this.lastUserPrompt = "";
     this.sessionBaseSnapshot = null;
     this.turnSnapshots = new Map(); // turnId -> GitSnapshot metadata
@@ -699,6 +611,7 @@ export class ThreadMonitor {
   }
 
   resetTurnTelemetry(turnId) {
+    if (!this.touchedFilesByTurn.has(turnId)) this.touchedFilesByTurn.set(turnId, new Map());
     this.activeTurnId = turnId;
     this.turnStatus = "inProgress";
     this.turnStartedAt = Date.now();
@@ -953,8 +866,16 @@ export class ThreadMonitor {
   recordUserMessage(text, turnId = null, itemId = null) {
     const clean = String(text || "").trim();
     if (!clean) return;
-    const id = itemId || `usr_${Date.now()}_${this.seq + 1}`;
+    const id = itemId || `usr_${crypto.randomUUID()}`;
     if (this.conversationMessages.some((m) => m.id === id)) return;
+    const tid = turnId || this.activeTurnId;
+    if (itemId && tid) {
+      const local = this.conversationMessages.find(m => m.turnId === tid && m.role === "user" && m.id.startsWith("usr_") && m.text === clean.slice(0, 16000));
+      if (local) {
+        local.id = itemId;
+        return;
+      }
+    }
     this.conversationMessages.push({
       id,
       role: "user",
@@ -1000,33 +921,43 @@ export class ThreadMonitor {
     }
   }
 
-  recordTouchedFiles(paths, turnId = null) {
-    if (!Array.isArray(paths) || paths.length === 0) return;
-    const tid = turnId || this.activeTurnId || "__session__";
-    let set = this.touchedFilesByTurn.get(tid);
-    if (!set) {
-      set = new Set();
-      this.touchedFilesByTurn.set(tid, set);
-      if (this.touchedFilesByTurn.size > 30) {
-        const oldest = this.touchedFilesByTurn.keys().next().value;
-        this.touchedFilesByTurn.delete(oldest);
-      }
-    }
+  recordTouchedFiles(paths, turnId = this.activeTurnId, written = false, repoRelative = false) {
+    if (!turnId) return;
+    const workspace = this.turnWorkspaces.get(turnId) ?? this.turnSnapshots.get(turnId);
+    if (!this.touchedFilesByTurn.has(turnId)) this.touchedFilesByTurn.set(turnId, new Map());
+    const files = this.touchedFilesByTurn.get(turnId);
+    const cwd = workspace?.cwd || this.cwd;
     for (const p of paths) {
-      if (!p) continue;
-      set.add(p);
+      const base = repoRelative && workspace?.repoRoot ? workspace.repoRoot : cwd;
+      const abs = path.resolve(base, p);
       this.touchedFiles.add(p);
+      if (!files.has(abs)) files.set(abs, undefined);
+      if (written) files.set(abs, capturePathFingerprint(workspace, abs));
     }
   }
 
-  getTouchedFilesForTurn(turnId = null) {
-    const combined = new Set(this.diffStats?.files || []);
-    if (turnId && this.touchedFilesByTurn.has(turnId)) {
-      for (const p of this.touchedFilesByTurn.get(turnId)) combined.add(p);
-    } else {
-      for (const p of this.touchedFiles) combined.add(p);
+  rollbackTurnIds(turnId) {
+    const ids = [...this.touchedFilesByTurn.keys()];
+    const index = turnId ? ids.indexOf(turnId) : 0;
+    return index < 0 ? [] : ids.slice(index);
+  }
+
+  getTouchedFilesForTurn(turnId) {
+    return [...new Set(this.rollbackTurnIds(turnId).flatMap(id => [...this.touchedFilesByTurn.get(id).keys()]))];
+  }
+
+  restoreOptions(turnId) {
+    const expectedContents = new Map();
+    for (const id of this.rollbackTurnIds(turnId)) {
+      for (const [file, fingerprint] of this.touchedFilesByTurn.get(id)) {
+        expectedContents.set(file, fingerprint);
+      }
     }
-    return [...combined];
+    return {
+      worktreePath: this.worktreeInfo?.cleanedUp ? null : this.worktreeInfo?.worktreePath,
+      touchedPaths: this.getTouchedFilesForTurn(turnId),
+      expectedContents,
+    };
   }
 
   isPlanGateBlocking() {
@@ -1041,7 +972,7 @@ export class ThreadMonitor {
     }
   }
 
-  confirmAutoInterrupt(turnId, succeeded) {
+  confirmAutoInterrupt(turnId, succeeded, error = null) {
     if (succeeded) {
       this.autoInterruptedTurnId = turnId;
       if (this.autoInterruptInFlightTurnId === turnId) {
@@ -1054,7 +985,7 @@ export class ThreadMonitor {
       if (this.autoInterruptedTurnId === turnId) {
         this.autoInterruptedTurnId = null;
       }
-      this.recordEvent("watchdog_auto_interrupt_failed", { turnId });
+      this.recordEvent("watchdog_auto_interrupt_failed", { turnId, error });
     }
   }
 
@@ -1178,27 +1109,19 @@ export class ThreadMonitor {
     if (this.recordedGuardHits.has(hitKey)) return;
     this.recordedGuardHits.add(hitKey);
     if (this.onHarnessGuardHit) {
-      try {
-        this.onHarnessGuardHit({
-          threadId: this.threadId,
-          cwd: this.cwd,
-          lessonId,
-          guardType,
-          detail,
-        });
-      } catch {
-        // Non-fatal
-      }
+      this.onHarnessGuardHit({
+        threadId: this.threadId,
+        cwd: this.cwd,
+        lessonId,
+        guardType,
+        detail,
+      });
     }
   }
 
   _emitStateChange(reason) {
     if (this.onStateChange) {
-      try {
-        this.onStateChange({ threadId: this.threadId, reason });
-      } catch {
-        // Non-fatal
-      }
+      this.onStateChange({ threadId: this.threadId, reason });
     }
   }
 
@@ -1329,10 +1252,16 @@ export class ThreadMonitor {
         if (nextHash && nextHash !== this.diffHash) {
           this.lastFileChangeSeq = this.seq + 1;
         }
+        const previousSections = new Map(splitUnifiedDiffByFile(this.diffTurnId === params.turnId ? this.diffText : "").map(s => [s.file, s.lines.join("\n")]));
+        for (const section of splitUnifiedDiffByFile(diff)) {
+          if (section.lines.join("\n") !== previousSections.get(section.file)) {
+            this.recordTouchedFiles(section.paths, params.turnId || this.activeTurnId, true, true);
+          }
+        }
+        this.diffTurnId = params.turnId || this.activeTurnId;
         this.diffText = diff;
         this.diffHash = nextHash;
         this.diffStats = parseUnifiedDiffStats(diff);
-        this.recordTouchedFiles(this.diffStats.files, params?.turnId || this.activeTurnId);
         this.consecutiveReadOnlyChecks = 0;
         this.readOnlyRepeatCounts.clear();
         this.recordEvent("diff_updated", {
@@ -1548,7 +1477,7 @@ export class ThreadMonitor {
           this.readOnlyRepeatCounts.clear();
           this.lastFileChangeSeq = this.seq;
           const paths = extractFilePathsFromChangeItem(item);
-          this.recordTouchedFiles(paths, params?.turnId || this.activeTurnId);
+          this.recordTouchedFiles(paths, params?.turnId || this.activeTurnId, item.status !== "failed" && item.status !== "declined");
           this._checkScopeViolations(paths, "file_change_completed");
           this._checkEditThrash(paths);
         } else if (item.type === "contextCompaction") {
@@ -1565,7 +1494,8 @@ export class ThreadMonitor {
 
       case "turn/completed": {
         const turn = params?.turn || {};
-        const status = turn.status || "completed";
+        let status = turn.status || "completed";
+        let turnError = turn.error || null;
         const turnId = turn.id || this.activeTurnId;
         const completedAt = Date.now();
 
@@ -1638,19 +1568,24 @@ export class ThreadMonitor {
                 threadId: this.threadId,
                 ...gateDetail,
               });
-            } catch {
-              // If hook throws synchronously, fall back to waking supervisor below
-              this.turnStatus = status;
+            } catch (err) {
+              this.turnStatus = "failed";
+              this.turnError = err.message;
               this.turnCompletedAt = completedAt;
-              this.pushTrigger("turn_completed", { turnId, status, error: this.turnError });
+              this.pushTrigger("turn_failed", { turnId, error: this.turnError });
             }
             break;
+          }
+          if (missingCommands.length) {
+            status = "failed";
+            turnError = "Verification failed: " + missingCommands.join(", ");
+            Object.assign(this.turnHistory.at(-1), { status, error: turnError });
           }
         }
 
         this.turnStatus = status;
         this.turnCompletedAt = completedAt;
-        this.turnError = turn.error || null;
+        this.turnError = turnError;
         this.lastCompletedTurnId = turnId;
         if (this.activeTurnId === turnId) {
           this.activeTurnId = null;
@@ -1658,7 +1593,7 @@ export class ThreadMonitor {
         this.activeItemId = null;
         this.activeItemStartedAt = null;
 
-        this.recordEvent("turn_completed", { turnId, status, error: this.turnError });
+        this.recordEvent(status === "failed" ? "turn_failed" : "turn_completed", { turnId, status, error: this.turnError });
 
         const reason =
           status === "interrupted"
@@ -1673,18 +1608,14 @@ export class ThreadMonitor {
         } else {
           this.pushTrigger(reason, { turnId, status, error: this.turnError });
         }
-        this._emitStateChange("turn_completed");
+        this._emitStateChange(reason);
         if (this.onTurnCompleted) {
-          try {
-            this.onTurnCompleted({
-              threadId: this.threadId,
-              turnId,
-              status,
-              error: this.turnError,
-            });
-          } catch {
-            // Non-fatal
-          }
+          this.onTurnCompleted({
+            threadId: this.threadId,
+            turnId,
+            status,
+            error: this.turnError,
+          });
         }
         break;
       }
@@ -1700,11 +1631,7 @@ export class ThreadMonitor {
             rpcId,
           });
           if (this.onRequestResolved) {
-            try {
-              this.onRequestResolved(reqKey);
-            } catch {
-              // Non-fatal
-            }
+            this.onRequestResolved(reqKey);
           }
         }
         break;
@@ -1740,10 +1667,9 @@ export class ThreadMonitor {
       });
 
       // P1-3 Phase Gate enforcement: block mutating commands until submit_plan is explicitly approved
-      const cleanCmd = stripShellWrapper(risk.command);
       if (
         this.isPlanGateBlocking() &&
-        (!cleanCmd || !READ_ONLY_CHECK_CMD_RE.test(cleanCmd))
+        !isPlanReadOnlyCommand(params.command)
       ) {
         risk.reasons.push("plan_not_yet_approved");
         risk.highRisk = true;

@@ -40,6 +40,13 @@ export function createMonitorUiState() {
   };
 }
 
+export function acknowledgeDiffComments(state, threadId, sent) {
+  const ids = new Set(sent.map(comment => comment.id));
+  const remaining = (state.diffCommentsByThread.get(threadId) || []).filter(comment => !ids.has(comment.id));
+  if (remaining.length) state.diffCommentsByThread.set(threadId, remaining);
+  else state.diffCommentsByThread.delete(threadId);
+}
+
 /**
  * Normalize a thread cwd into its project root key so Git Worktree threads
  * (`<repo>/.codex-supervisor/worktrees/<slug>`) cluster directly under `<repo>`.
@@ -224,6 +231,11 @@ export function acceptSnapshot(
 
   const snapThreadId = snapshot.selected?.threadId || snapshot.selectedThreadId || null;
 
+  if (state.snapshotEpoch === state.selectionEpoch && state.snapshot?.selected?.threadId === snapThreadId &&
+      snapshot.selected?.seq < state.snapshot?.selected?.seq) {
+    return { accepted: false, reason: "stale_seq" };
+  }
+
   // 2. If we asked for a specific threadId, require the response to match it
   //    (unless that thread no longer exists in the daemon thread list).
   if (requestedThreadId && snapThreadId && snapThreadId !== requestedThreadId) {
@@ -274,6 +286,7 @@ export function acceptSnapshot(
     state.cachedDiffText = "";
   }
 
+  state.snapshotEpoch = state.selectionEpoch;
   state.snapshot = snapshot;
   state.displayedThreadId = snapThreadId;
   state.displayedTurnId = snapshot.selected?.turnId || null;

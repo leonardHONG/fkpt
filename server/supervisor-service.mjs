@@ -3,6 +3,8 @@ import path from "node:path";
 import { CodexAppServerClient, probeDaemonInfo } from "./codex-client.mjs";
 import {
   captureWorkspaceSnapshot,
+  identifyWorkspace,
+  matchesSnapshotWorktree,
   restoreWorkspaceSnapshot,
   verifyWorkspaceSnapshot,
 } from "./git-snapshot.mjs";
@@ -17,6 +19,7 @@ import {
   computeDiffHash,
   normalizeCommandSignature,
   parseUnifiedDiffStats,
+  isPlanReadOnlyCommand,
 } from "./watchdog.mjs";
 import {
   createWorktree,
@@ -46,7 +49,7 @@ export const BLIND_REVIEW_OUTPUT_SCHEMA = {
       items: {
         type: "object",
         additionalProperties: false,
-        required: ["file", "issue", "fix"],
+        required: ["file", "line", "issue", "fix"],
         properties: {
           file: { type: "string" },
           line: { type: ["integer", "null"] },
@@ -110,7 +113,7 @@ export function buildTurnInputItems({ prompt, images = [], mentions = [], cwd = 
     for (const m of mentions) {
       if (!m) continue;
       if (typeof m === "string" && m.trim()) {
-        const raw = m.trim();
+        const raw = m;
         const resolved = path.isAbsolute(raw)
           ? raw
           : path.resolve(cwd || process.cwd(), raw);
@@ -120,7 +123,7 @@ export function buildTurnInputItems({ prompt, images = [], mentions = [], cwd = 
           path: resolved,
         });
       } else if (typeof m === "object" && m.path) {
-        const raw = String(m.path).trim();
+        const raw = String(m.path);
         const resolved = path.isAbsolute(raw)
           ? raw
           : path.resolve(cwd || process.cwd(), raw);
@@ -255,7 +258,7 @@ export const STANDARD_DELIVERY_OUTPUT_SCHEMA = {
       items: {
         type: "object",
         additionalProperties: false,
-        required: ["command", "passed"],
+        required: ["command", "passed", "notes"],
         properties: {
           command: { type: "string" },
           passed: { type: "boolean" },
@@ -438,43 +441,35 @@ export class SupervisorService {
 
   _persistRuntimeState() {
     if (!this.runtimeStatePath) return;
-    try {
-      const dir = path.dirname(this.runtimeStatePath);
-      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-      const sessions = [...this.monitors.values()].map((m) => ({
-        threadId: m.threadId,
-        name: m.name || null,
-        cwd: m.cwd,
-        repoRoot: m.worktreeInfo?.repoRoot || null,
-        turnStatus: m.turnStatus,
-        pendingCount: m.pendingRequests.size,
-        failureSignalCount: m.failureSignals.length,
-        suggestRecordLesson:
-          m.turnStatus !== "inProgress" && m.failureSignals.length > 0,
-        updatedAt: m.lastActivityAt || m.createdAt,
-      }));
-      const payload = {
-        pid: process.pid,
-        updatedAt: Date.now(),
-        sessions,
-      };
-      const tmp = `${this.runtimeStatePath}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + "\n", {
-        encoding: "utf8",
-        mode: 0o600,
-      });
-      fs.renameSync(tmp, this.runtimeStatePath);
-    } catch {
-      // Non-fatal: runtime-state persistence must never break MCP operations
-    }
+    const dir = path.dirname(this.runtimeStatePath);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const sessions = [...this.monitors.values()].map((m) => ({
+      threadId: m.threadId,
+      name: m.name || null,
+      cwd: m.cwd,
+      repoRoot: m.worktreeInfo?.repoRoot || null,
+      turnStatus: m.turnStatus,
+      pendingCount: m.pendingRequests.size,
+      failureSignalCount: m.failureSignals.length,
+      suggestRecordLesson:
+        m.turnStatus !== "inProgress" && m.failureSignals.length > 0,
+      updatedAt: m.lastActivityAt || m.createdAt,
+    }));
+    const payload = {
+      pid: process.pid,
+      updatedAt: Date.now(),
+      sessions,
+    };
+    const tmp = `${this.runtimeStatePath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + "\n", {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    fs.renameSync(tmp, this.runtimeStatePath);
   }
 
   _handleHarnessGuardHit({ lessonId, cwd }) {
-    try {
-      this.harness.recordGuardHit({ lessonId, cwd });
-    } catch {
-      // Non-fatal
-    }
+    this.harness.recordGuardHit({ lessonId, cwd });
   }
 
   _handleMonitorTurnCompleted({ threadId, status }) {
@@ -517,8 +512,8 @@ export class SupervisorService {
       status === "completed" &&
       (monitor.tokenUsage?.fillPercent || 0) >= 85
     ) {
-      this.compactSession({ threadId, reanchor: true }).catch(() => {
-        // Non-fatal
+      this.compactSession({ threadId, reanchor: true }).catch(err => {
+        monitor.recordEvent("auto_compact_failed", { error: err.message });
       });
     }
   }
@@ -528,7 +523,7 @@ export class SupervisorService {
     if (!monitor) return;
     const bouncePrompt = [
       `[Completion Gate ${attempt}/${maxVerifyRetries}] You modified files without passing required verification command(s) after your final edit: ${missingCommands.join(" ; ")}.`,
-      `Run ${missingCommands.join(" && ")} now, fix any failures, and only finish once every verification command exits 0 after your final edit.`,
+      `Run each command separately: ${missingCommands.join(", ")}, fix any failures, and only finish once every verification command exits 0 after your final edit.`,
     ].join("\n");
 
     this.dispatch({
@@ -698,29 +693,22 @@ export class SupervisorService {
   async startSession(args = {}) {
     await this.client.ensureConnected();
 
-    const mode = args.mode || this.defaultMode || "balanced";
-    const heartbeatSec = Number(args.heartbeatSec) || this.defaultHeartbeatSec || 120;
-    const stallSec =
-      args.stallSec !== undefined ? Number(args.stallSec) : this.defaultStallSec;
-    const sandbox = args.sandbox || "workspace-write";
-    const approvalPolicy = args.approvalPolicy || defaultApprovalPolicyForMode(mode);
-    const allowedPaths = Array.isArray(args.allowedPaths)
-      ? args.allowedPaths.filter(Boolean)
-      : [];
+    const existingMonitor = args.threadId ? this.monitors.get(args.threadId) : null;
+    const mode = args.mode ?? existingMonitor?.mode ?? this.defaultMode;
+    const heartbeatSec = Number(args.heartbeatSec ?? existingMonitor?.heartbeatSec ?? this.defaultHeartbeatSec);
+    const stallSec = Number(args.stallSec ?? existingMonitor?.stallSec ?? this.defaultStallSec);
+    const sandbox = args.sandbox ?? existingMonitor?.sandbox ?? "workspace-write";
+    const approvalPolicy = args.approvalPolicy ?? existingMonitor?.approvalPolicy ?? defaultApprovalPolicyForMode(mode);
+    const allowedPaths = args.allowedPaths?.filter(Boolean) ?? existingMonitor?.allowedPaths ?? [];
     const attached = Boolean(args.threadId);
-    // Quick Win: Only register/advertise dynamicTools on thread/start (thread/resume & thread/fork cannot register new dynamicTools)
-    const effectiveAskSupervisor = !attached && (args.enableAskSupervisor ?? true);
-    const effectiveRequirePlanApproval =
-      !attached && Boolean(args.requirePlanApproval);
-    const verifyCommands = Array.isArray(args.verifyCommands)
-      ? args.verifyCommands.map((c) => String(c || "").trim()).filter(Boolean)
-      : [];
-    const maxVerifyRetries =
-      args.maxVerifyRetries !== undefined ? Number(args.maxVerifyRetries) : 2;
-    const structuredDelivery = Boolean(args.structuredDelivery);
+    const effectiveAskSupervisor = existingMonitor?.askSupervisorEnabled ?? (!attached && (args.enableAskSupervisor ?? true));
+    const effectiveRequirePlanApproval = existingMonitor?.requirePlanApproval ?? (!attached && Boolean(args.requirePlanApproval));
+    const verifyCommands = args.verifyCommands?.map(c => c.trim()).filter(Boolean) ?? existingMonitor?.verifyCommands ?? [];
+    const maxVerifyRetries = Number(args.maxVerifyRetries ?? existingMonitor?.maxVerifyRetries ?? 2);
+    const structuredDelivery = args.structuredDelivery ?? existingMonitor?.structuredDelivery ?? false;
     const useHarness = args.useHarness ?? true;
-    const autoCompact = Boolean(args.autoCompact);
-    let cwd = args.cwd ? path.resolve(args.cwd) : process.cwd();
+    const autoCompact = args.autoCompact ?? existingMonitor?.autoCompact ?? false;
+    let cwd = path.resolve(args.cwd ?? existingMonitor?.cwd ?? process.cwd());
     let worktreeInfo = args._inheritWorktreeInfo || null;
 
     if (!attached && !worktreeInfo && args.worktree) {
@@ -775,8 +763,9 @@ export class SupervisorService {
     if (args.threadId) {
       const resumeParams = {
         threadId: args.threadId,
-        cwd: args.cwd ? cwd : null,
-        model: args.model || null,
+        cwd: args.cwd || existingMonitor ? cwd : null,
+        model: args.model ?? existingMonitor?.model ?? null,
+        config: { model_reasoning_effort: args.effort ?? existingMonitor?.effort ?? undefined },
         sandbox,
         approvalPolicy,
         developerInstructions,
@@ -820,25 +809,21 @@ export class SupervisorService {
       null;
 
     if (args.name || worktreeInfo) {
-      try {
-        await this.client.request("thread/name/set", {
-          threadId,
-          name: String(finalName),
-        });
-      } catch {
-        // Non-fatal if thread naming fails
-      }
+      await this.client.request("thread/name/set", {
+        threadId,
+        name: String(finalName),
+      });
     }
 
     const resolvedCwd = threadResp?.cwd || thread.cwd || cwd;
     const prevOverride = this.threadConfigOverrides.get(threadId) || null;
     const resolvedModel =
-      args.model || prevOverride?.model || threadResp?.model || null;
+      args.model || existingMonitor?.model || prevOverride?.model || threadResp?.model || null;
     const resolvedEffort =
-      args.effort || prevOverride?.effort || threadResp?.reasoningEffort || null;
+      args.effort || existingMonitor?.effort || prevOverride?.effort || threadResp?.reasoningEffort || null;
 
     // P1-10: Idempotent re-attach — reuse existing monitor in place instead of clobbering snapshots/waiters/pending!
-    let monitor = attached ? this.monitors.get(threadId) : null;
+    let monitor = existingMonitor;
     if (monitor) {
       monitor.name = finalName || monitor.name;
       monitor.cwd = resolvedCwd || monitor.cwd;
@@ -853,13 +838,15 @@ export class SupervisorService {
       }
       monitor.harnessGuards = compiledHarness.runtimeGuards;
       monitor.injectedLessonIds = compiledHarness.selectedLessons.map((l) => l.id);
-      if (Array.isArray(args.verifyCommands)) {
+      if (args.verifyCommands !== undefined) {
         monitor.setVerifyContract({
           verifyCommands,
           maxVerifyRetries,
           structuredDelivery,
         });
       }
+      monitor.maxVerifyRetries = maxVerifyRetries;
+      monitor.structuredDelivery = structuredDelivery;
       monitor.autoCompact = autoCompact;
     } else {
       monitor = this._createThreadMonitor({
@@ -892,13 +879,14 @@ export class SupervisorService {
       monitor.forkedFromId = thread.forkedFromId || null;
       this.monitors.set(threadId, monitor);
     }
+    monitor.approvalPolicy = approvalPolicy;
     this.writerLockedThreads.delete(threadId);
     this._invalidateDaemonListCache();
     this._persistRuntimeState();
 
     // When attaching to an existing daemon thread, hydrate any currently running turn
     // so turnStatus, activeTurnId, and active commandExecution are known immediately.
-    if (attached) {
+    if (attached && !existingMonitor) {
       let latestTurn = null;
       const resumedTurns = Array.isArray(thread.turns) ? thread.turns : [];
       if (resumedTurns.length > 0) {
@@ -921,8 +909,8 @@ export class SupervisorService {
           } else if (!latestTurn && descTurns[0]) {
             latestTurn = descTurns[0];
           }
-        } catch {
-          // Non-fatal if daemon doesn't support paginated turns list
+        } catch (err) {
+          monitor.recordEvent("turn_history_unavailable", { error: err.message });
         }
       }
       if (latestTurn) {
@@ -937,7 +925,7 @@ export class SupervisorService {
       cwd: resolvedCwd,
       model: resolvedModel,
       sandbox,
-      approvalPolicy: threadResp?.approvalPolicy || approvalPolicy,
+      approvalPolicy,
       mode,
       heartbeatSec,
       stallSec,
@@ -1010,13 +998,8 @@ export class SupervisorService {
     const targetCwd = args.cwd ? path.resolve(args.cwd) : monitor.cwd;
 
     // Zero-intrusion pre-turn git tree snapshot for atomic file + conversation rollback
-    let snapshot = null;
-    if (args.snapshot !== false) {
-      snapshot = await captureWorkspaceSnapshot(targetCwd);
-      if (snapshot?.available && !monitor.sessionBaseSnapshot) {
-        monitor.sessionBaseSnapshot = snapshot;
-      }
-    }
+    const workspace = await identifyWorkspace(targetCwd);
+    const snapshot = args.snapshot === false ? null : await captureWorkspaceSnapshot(targetCwd, workspace);
 
     const input = buildTurnInputItems({
       prompt,
@@ -1052,19 +1035,20 @@ export class SupervisorService {
     }
 
     const resp = await this.client.request("turn/start", turnParams);
-    const turnId = resp?.turn?.id || null;
-    if (turnId) {
-      monitor.resetTurnTelemetry(turnId);
-      if (snapshot?.available) {
-        monitor.turnSnapshots.set(turnId, snapshot);
-        if (monitor.turnSnapshots.size > 12) {
-          const oldestKey = monitor.turnSnapshots.keys().next().value;
-          monitor.turnSnapshots.delete(oldestKey);
-        }
+    const turnId = resp?.turn?.id;
+    if (!turnId) throw new Error("turn/start returned no turn ID");
+    if (!monitor.sessionDispatched) {
+      monitor.sessionBaseSnapshot = snapshot;
+      monitor.sessionDispatched = true;
+    }
+    monitor.turnWorkspaces.set(turnId, { ...workspace, cwd: workspace.cwd ?? targetCwd });
+    monitor.resetTurnTelemetry(turnId);
+    if (snapshot?.available) {
+      monitor.turnSnapshots.set(turnId, snapshot);
+      if (monitor.turnSnapshots.size > 12) {
+        const oldestKey = monitor.turnSnapshots.keys().next().value;
+        monitor.turnSnapshots.delete(oldestKey);
       }
-    } else {
-      monitor.turnStatus = "inProgress";
-      monitor.turnStartedAt = Date.now();
     }
 
     if (!isVerifyRetry) {
@@ -1096,6 +1080,7 @@ export class SupervisorService {
         mentions: input.filter((i) => i.type === "mention").length,
       },
       snapshotCaptured: Boolean(snapshot?.available),
+      snapshotError: snapshot?.reason ?? null,
       snapshotTree: snapshot?.available ? snapshot.treeSha : null,
       nextStep: `Call codex_watch(threadId="${threadId}") to wait quietly until plan_approval/plan_ready, approvals, anomalies/stalls, completion, or ${monitor.heartbeatSec}s quiet heartbeat.`,
     };
@@ -1170,24 +1155,17 @@ export class SupervisorService {
     return monitor.watch({ waitSeconds, wakeOn });
   }
 
-  _fireAutoInterrupt(threadId, turnId) {
-    const monitor = this.monitors.get(threadId);
-    if (monitor) {
-      for (const [reqKey, pending] of [...monitor.pendingRequests.entries()]) {
-        if (pending.turnId === turnId) {
-          this._cancelPendingRequest(monitor, reqKey, pending);
-        }
+  async _fireAutoInterrupt(threadId, turnId) {
+    const monitor = this._getMonitorOrThrow(threadId);
+    try {
+      for (const [reqKey, pending] of monitor.pendingRequests) {
+        if (pending.turnId === turnId) await this._cancelPendingRequest(monitor, reqKey, pending);
       }
+      await this.client.request("turn/interrupt", { threadId, turnId });
+      monitor.confirmAutoInterrupt(turnId, true);
+    } catch (err) {
+      monitor.confirmAutoInterrupt(turnId, false, err.message);
     }
-    return this.client
-      .request("turn/interrupt", { threadId, turnId })
-      .then(() => {
-        monitor?.confirmAutoInterrupt(turnId, true);
-      })
-      .catch(() => {
-        // Clear in-flight lock so Watchdog stays armed if turn/interrupt failed transiently
-        monitor?.confirmAutoInterrupt(turnId, false);
-      });
   }
 
   async steer(args = {}) {
@@ -1277,7 +1255,7 @@ export class SupervisorService {
       interruptedTurnId = targetTurnId;
       for (const [reqKey, pending] of [...monitor.pendingRequests.entries()]) {
         if (pending.turnId === targetTurnId) {
-          this._cancelPendingRequest(monitor, reqKey, pending);
+          await this._cancelPendingRequest(monitor, reqKey, pending);
         }
       }
 
@@ -1355,7 +1333,7 @@ export class SupervisorService {
     // Cancel any pending approvals on this turn cleanly before interrupting
     for (const [reqKey, pending] of [...monitor.pendingRequests.entries()]) {
       if (pending.turnId === targetTurnId) {
-        this._cancelPendingRequest(monitor, reqKey, pending);
+        await this._cancelPendingRequest(monitor, reqKey, pending);
       }
     }
 
@@ -1403,39 +1381,35 @@ export class SupervisorService {
     return result;
   }
 
-  _cancelPendingRequest(monitor, reqKey, pending) {
+  async _cancelPendingRequest(monitor, reqKey, pending) {
+    if (
+      pending.kind === "command_approval" ||
+      pending.kind === "file_approval"
+    ) {
+      await this.client.respondServerRequest(pending.rpcId, { decision: "cancel" });
+    } else if (
+      pending.kind === "ask_supervisor" ||
+      pending.kind === "plan_approval" ||
+      pending.kind === "dynamic_tool"
+    ) {
+      await this.client.respondServerRequest(pending.rpcId, {
+        success: false,
+        contentItems: [
+          {
+            type: "inputText",
+            text: "Turn interrupted by supervisor.",
+          },
+        ],
+      });
+    } else {
+      await this.client.failServerRequest(
+        pending.rpcId,
+        -32000,
+        "Turn interrupted by supervisor",
+      );
+    }
     monitor.consumePendingRequest(reqKey);
     this.requestIndex.delete(reqKey);
-    try {
-      if (
-        pending.kind === "command_approval" ||
-        pending.kind === "file_approval"
-      ) {
-        this.client.respondServerRequest(pending.rpcId, { decision: "cancel" });
-      } else if (
-        pending.kind === "ask_supervisor" ||
-        pending.kind === "plan_approval" ||
-        pending.kind === "dynamic_tool"
-      ) {
-        this.client.respondServerRequest(pending.rpcId, {
-          success: false,
-          contentItems: [
-            {
-              type: "inputText",
-              text: "Turn interrupted by supervisor.",
-            },
-          ],
-        });
-      } else {
-        this.client.failServerRequest(
-          pending.rpcId,
-          -32000,
-          "Turn interrupted by supervisor",
-        );
-      }
-    } catch {
-      // Ignore if socket already closed
-    }
   }
 
   async respond(args = {}) {
@@ -1480,6 +1454,10 @@ export class SupervisorService {
         throw new Error(
           `Invalid decision "${decision}" for ${pending.kind}. Expected one of: ${valid.join(", ")}`,
         );
+      }
+      if (decision.startsWith("accept") && monitor.isPlanGateBlocking() &&
+          (pending.kind === "file_approval" || !isPlanReadOnlyCommand(pending.details.command))) {
+        throw new Error("Plan approval required before approving writes.");
       }
       responsePayload = { decision };
     } else if (pending.kind === "permissions_approval") {
@@ -1633,7 +1611,8 @@ export class SupervisorService {
     if (!threadId) throw new Error("threadId is required");
     const monitor = this._getMonitorOrThrow(threadId);
 
-    if (monitor.turnStatus === "inProgress" && monitor.activeTurnId) {
+    if (monitor.turnStatus === "inProgress") {
+      if (!monitor.activeTurnId) throw new Error("Active turn has not confirmed completion");
       const stopRes = await this.interrupt({
         threadId,
         turnId: monitor.activeTurnId,
@@ -1657,8 +1636,8 @@ export class SupervisorService {
 
     const targetBeforeTurnId =
       beforeTurnId ||
-      monitor.lastCompletedTurnId ||
       monitor.activeTurnId ||
+      monitor.lastCompletedTurnId ||
       monitor.turnHistory[monitor.turnHistory.length - 1]?.turnId;
 
     if (!targetBeforeTurnId) {
@@ -1678,6 +1657,8 @@ export class SupervisorService {
           `Cannot perform atomic file rollback for turn ${targetBeforeTurnId}: exact pre-turn git snapshot is missing or expired (${check.reason}). Neither conversation nor files were modified; pass restoreFiles=false to revert conversation history only.`,
         );
       }
+      const preflight = await restoreWorkspaceSnapshot(exactSnap, { ...monitor.restoreOptions(targetBeforeTurnId), preflight: true });
+      if (!preflight.ready) return { threadId, threadReverted: false, conflicts: preflight.conflicts || [], filesRestored: preflight, warning: preflight.reason };
       verifiedSnapshot = exactSnap;
     }
 
@@ -1689,17 +1670,9 @@ export class SupervisorService {
     let filesRestored = null;
     let partialFailure = false;
     if (restoreFiles && verifiedSnapshot) {
-      const isolatedWorktree = Boolean(
-        monitor.worktreeInfo && !monitor.worktreeInfo.cleanedUp,
-      );
       try {
-        // P0-2: Only full-repo restore inside an isolated worktree (or explicit opt-in);
-        // shared checkouts use scoped task-write-set restoration so sibling windows' files are never clobbered.
-        filesRestored = await restoreWorkspaceSnapshot(verifiedSnapshot, {
-          isolatedWorktree,
-          touchedPaths: monitor.getTouchedFilesForTurn(targetBeforeTurnId),
-          allowSharedCheckoutRestore: Boolean(args.allowSharedCheckoutRestore),
-        });
+        filesRestored = await restoreWorkspaceSnapshot(verifiedSnapshot, monitor.restoreOptions(targetBeforeTurnId));
+        partialFailure = !filesRestored.restored;
         if (filesRestored.restored) {
           monitor.diffText = "";
           monitor.diffHash = "";
@@ -1725,6 +1698,14 @@ export class SupervisorService {
       }
     }
 
+    const revertedIds = new Set(monitor.rollbackTurnIds(targetBeforeTurnId));
+    for (const id of revertedIds) {
+      monitor.touchedFilesByTurn.delete(id);
+      monitor.turnWorkspaces.delete(id);
+      monitor.turnSnapshots.delete(id);
+    }
+    monitor.turnHistory = monitor.turnHistory.filter(turn => !revertedIds.has(turn.turnId));
+    monitor.lastCompletedTurnId = monitor.turnHistory.at(-1)?.turnId ?? null;
     monitor.turnStatus = "idle";
     monitor.activeTurnId = null;
     monitor.recordEvent("supervisor_reverted", {
@@ -1744,11 +1725,12 @@ export class SupervisorService {
       revertedBeforeTurnId: targetBeforeTurnId,
       threadReverted: true,
       partialFailure,
+      conflicts: filesRestored?.conflicts ?? [],
       result: revertResp,
       filesRestored,
       warning: restoreFiles
         ? partialFailure
-          ? `Partial rollback: conversation history was reverted, but disk file restore failed (${filesRestored?.error}).`
+          ? `Partial rollback: conversation history was reverted, but disk file restore failed (${filesRestored?.error || filesRestored?.reason}).`
           : filesRestored?.restored
             ? filesRestored.mode === "scoped"
               ? "Scoped atomic rollback complete: conversation history and this turn's modified files were restored while preserving sibling workspace files."
@@ -1772,7 +1754,8 @@ export class SupervisorService {
     const restoreFiles = args.restoreFiles ?? true;
     const archiveOld = Boolean(args.archiveOld);
 
-    if (oldMonitor.turnStatus === "inProgress" && oldMonitor.activeTurnId) {
+    if (oldMonitor.turnStatus === "inProgress") {
+      if (!oldMonitor.activeTurnId) throw new Error("Active turn has not confirmed completion");
       const stopRes = await this.interrupt({
         threadId,
         turnId: oldMonitor.activeTurnId,
@@ -1787,45 +1770,11 @@ export class SupervisorService {
     // 1. P0-1 + P0-2: Validate exact target snapshot BEFORE modifying workspace or closing thread!
     let filesRestored = null;
     if (restoreFiles) {
-      let snap = null;
-      if (args.beforeTurnId) {
-        snap = oldMonitor.turnSnapshots.get(args.beforeTurnId) || null;
-        const check = await verifyWorkspaceSnapshot(snap);
-        if (!check.valid) {
-          throw new Error(
-            `Cannot handoff with restoreFiles=true for explicit beforeTurnId=${args.beforeTurnId}: exact pre-turn git snapshot not available (${check.reason}).`,
-          );
-        }
-      } else {
-        snap =
-          oldMonitor.sessionBaseSnapshot ||
-          oldMonitor.turnSnapshots.values().next().value ||
-          null;
-      }
-
-      if (snap?.available) {
-        const check = await verifyWorkspaceSnapshot(snap);
-        if (check.valid) {
-          const isolatedWorktree = Boolean(
-            oldMonitor.worktreeInfo && !oldMonitor.worktreeInfo.cleanedUp,
-          );
-          filesRestored = await restoreWorkspaceSnapshot(snap, {
-            isolatedWorktree,
-            touchedPaths: oldMonitor.getTouchedFilesForTurn(args.beforeTurnId || null),
-            allowSharedCheckoutRestore: Boolean(args.allowSharedCheckoutRestore),
-          });
-        } else {
-          filesRestored = {
-            restored: false,
-            reason: check.reason,
-          };
-        }
-      } else {
-        filesRestored = {
-          restored: false,
-          reason: "No pre-attempt git snapshot recorded; disk files left as-is.",
-        };
-      }
+      const snap = args.beforeTurnId ? oldMonitor.turnSnapshots.get(args.beforeTurnId) : oldMonitor.sessionBaseSnapshot;
+      const check = await verifyWorkspaceSnapshot(snap);
+      if (!check.valid) throw new Error("Cannot handoff: exact pre-turn git snapshot not available (" + check.reason + ").");
+      filesRestored = await restoreWorkspaceSnapshot(snap, oldMonitor.restoreOptions(args.beforeTurnId));
+      if (!filesRestored.restored) throw new Error("Cannot handoff: " + filesRestored.reason);
     }
 
     // 2. Distill crisp 1-3 line pitfall guide
@@ -1851,20 +1800,16 @@ export class SupervisorService {
     if (args.recordToHarness && pitfalls.length > 0) {
       const scopeCwd = oldMonitor.worktreeInfo?.repoRoot || oldMonitor.cwd;
       for (const rule of pitfalls) {
-        try {
-          const rec = await this.recordHarnessLesson({
-            scope: "project",
-            cwd: scopeCwd,
-            category: "pitfall",
-            rule,
-            severity: "medium",
-            source: "handoff",
-            injectLive: false,
-          });
-          recordedLessons.push(rec.lesson);
-        } catch {
-          // Non-fatal
-        }
+        const rec = await this.recordHarnessLesson({
+          scope: "project",
+          cwd: scopeCwd,
+          category: "pitfall",
+          rule,
+          severity: "medium",
+          source: "handoff",
+          injectLive: false,
+        });
+        recordedLessons.push(rec.lesson);
       }
     }
 
@@ -1996,6 +1941,7 @@ export class SupervisorService {
       threadId,
     });
 
+    let reanchorError = null;
     let reanchored = false;
     if (reanchor && monitor) {
       const anchorLines = [
@@ -2029,8 +1975,8 @@ export class SupervisorService {
             ],
           });
           reanchored = true;
-        } catch {
-          // Graceful fallback if daemon rejects item shape or thread is busy
+        } catch (err) {
+          reanchorError = err.message;
         }
       }
       monitor.contextPressureAlerted = false;
@@ -2041,6 +1987,7 @@ export class SupervisorService {
       threadId,
       compacted: true,
       reanchored,
+      reanchorError,
       result: compactResp,
     };
   }
@@ -2059,8 +2006,7 @@ export class SupervisorService {
 
     if (!cwd && sourceThreadId) {
       const readRes = await this.client
-        .request("thread/read", { threadId: sourceThreadId, includeTurns: false })
-        .catch(() => null);
+        .request("thread/read", { threadId: sourceThreadId, includeTurns: false });
       cwd = readRes?.thread?.cwd || process.cwd();
       sourceName = sourceName || readRes?.thread?.name || null;
     }
@@ -2253,6 +2199,8 @@ export class SupervisorService {
       throw new Error(`Thread ${threadId} was not started with worktree isolation.`);
     }
 
+    if (monitor.turnStatus === "inProgress" && ["merge", "remove"].includes(action)) throw new Error("Stop the running turn before worktree " + action);
+
     if (action === "diff") {
       return inspectWorktreeDiff({
         worktreePath: wt.worktreePath,
@@ -2272,8 +2220,8 @@ export class SupervisorService {
         autoCommitDirty: args.autoCommitDirty ?? true,
         cleanup: args.cleanup ?? true,
       });
-      if (res.merged && res.cleanedUp) {
-        monitor.worktreeInfo = { ...wt, merged: true, cleanedUp: true };
+      if (res.merged) {
+        monitor.worktreeInfo = { ...wt, merged: true, cleanedUp: res.cleanedUp };
       }
       monitor.recordEvent("worktree_merged", res);
       return res;
@@ -2284,9 +2232,9 @@ export class SupervisorService {
         repoRoot: wt.repoRoot,
         worktreePath: wt.worktreePath,
         branch: wt.branch,
-        force: args.force ?? true,
+        force: args.force === true,
       });
-      monitor.worktreeInfo = { ...wt, cleanedUp: true };
+      monitor.worktreeInfo = { ...wt, cleanedUp: !res.branchError };
       monitor.recordEvent("worktree_removed", res);
       return res;
     }
@@ -2328,22 +2276,16 @@ export class SupervisorService {
     const monitor = this.monitors.get(threadId);
 
     if (monitor && interruptIfRunning && monitor.turnStatus === "inProgress") {
-      await this.interrupt({ threadId });
-    }
-
-    if (archive) {
-      await this.client.request("thread/archive", { threadId });
+      const stopped = await this.interrupt({ threadId });
+      if (!stopped.stoppedConfirmed) throw new Error("Cannot close: turn stop has not been confirmed");
     }
 
     let worktreeRemoved = null;
     if (shouldRemoveWorktree && monitor?.worktreeInfo && !monitor.worktreeInfo.cleanedUp) {
-      worktreeRemoved = await removeWorktree({
-        repoRoot: monitor.worktreeInfo.repoRoot,
-        worktreePath: monitor.worktreeInfo.worktreePath,
-        branch: monitor.worktreeInfo.branch,
-        force: true,
-      }).catch((err) => ({ removed: false, error: err?.message || String(err) }));
+      worktreeRemoved = await this.manageWorktree({ threadId, action: "remove", force: args.force === true });
+      if (worktreeRemoved.branchError) throw new Error(worktreeRemoved.branchError);
     }
+    if (archive) await this.client.request("thread/archive", { threadId });
 
     if (monitor) {
       for (const reqKey of monitor.pendingRequests.keys()) {
@@ -2416,6 +2358,7 @@ export class SupervisorService {
 
     // Best-effort live injection of newly learned rule into matching active sessions via `thread/inject_items`
     const liveInjectedThreads = [];
+    const injectionErrors = [];
     if (args.injectLive !== false && this.client.getConnectionInfo().connected) {
       const injectText = `[Supervisor Live Guardrail Update] New verified rule (${recorded.lesson.severity}/${recorded.lesson.category}): ${recorded.lesson.rule}`;
       for (const tid of hotUpdatedThreads) {
@@ -2436,8 +2379,8 @@ export class SupervisorService {
             lessonId: recorded.lesson.id,
           });
           liveInjectedThreads.push(tid);
-        } catch {
-          // Graceful fallback if daemon rejects injection
+        } catch (err) {
+          injectionErrors.push({ threadId: tid, error: err.message });
         }
       }
     }
@@ -2446,6 +2389,7 @@ export class SupervisorService {
       ...recorded,
       hotUpdatedThreads,
       liveInjectedThreads,
+      injectionErrors,
       note:
         "Lesson saved to persistent failure harness. Future Codex sessions in this scope will automatically receive it in developerInstructions, executable guard rules are active immediately on matching sessions, and active sessions received live rule injection when supported.",
     };
@@ -2572,8 +2516,7 @@ export class SupervisorService {
     let sourceThread = {};
     if (!existingMonitor) {
       const readRes = await this.client
-        .request("thread/read", { threadId: sourceThreadId, includeTurns: false })
-        .catch(() => null);
+        .request("thread/read", { threadId: sourceThreadId, includeTurns: false });
       sourceThread = readRes?.thread || {};
     }
 
@@ -2662,14 +2605,10 @@ export class SupervisorService {
         : null;
 
     if (resolvedName) {
-      try {
-        await this.client.request("thread/name/set", {
-          threadId: forkedId,
-          name: resolvedName,
-        });
-      } catch {
-        // Non-fatal if thread naming fails
-      }
+      await this.client.request("thread/name/set", {
+        threadId: forkedId,
+        name: resolvedName,
+      });
     }
 
     const resolvedCwd = forkResp?.cwd || forkedThread.cwd || cwd;
@@ -2710,6 +2649,7 @@ export class SupervisorService {
       ),
       autoCompact: Boolean(args.autoCompact ?? existingMonitor?.autoCompact),
     });
+    monitor.approvalPolicy = approvalPolicy;
     monitor.originator = forkedThread.originator || "codex-supervisor";
     monitor.forkedFromId = forkedThread.forkedFromId || sourceThreadId;
     this.monitors.set(forkedId, monitor);
@@ -2729,8 +2669,8 @@ export class SupervisorService {
       if (latestTurn) {
         monitor.hydrateTurn(latestTurn);
       }
-    } catch {
-      // Non-fatal if daemon doesn't support turns list
+    } catch (err) {
+          monitor.recordEvent("turn_history_unavailable", { error: err.message });
     }
 
     monitor.recordEvent("thread_forked", {
@@ -2743,6 +2683,7 @@ export class SupervisorService {
     if (initialPrompt) {
       dispatched = await this.dispatch({
         threadId: forkedId,
+        mentions: args.mentions,
         prompt: initialPrompt,
         cwd: resolvedCwd,
         model: resolvedModel || undefined,
@@ -2804,10 +2745,9 @@ export class SupervisorService {
         daemonThreadsRaw = this._daemonListCache.daemonThreadsRaw;
       } else {
         const [loadedRes, listRes] = await Promise.all([
-          this.client.request("thread/loaded/list", {}).catch(() => ({ data: [] })),
+          this.client.request("thread/loaded/list", {}),
           this.client
-            .request("thread/list", { limit })
-            .catch(() => ({ data: [] })),
+            .request("thread/list", { limit }),
         ]);
         loadedIds = new Set(Array.isArray(loadedRes?.data) ? loadedRes.data : []);
         daemonThreadsRaw = Array.isArray(listRes?.data) ? listRes.data : [];
@@ -3038,49 +2978,45 @@ export class SupervisorService {
     let defaultEffort = null;
     const models = [];
 
-    try {
-      const [listRes, cfgRes] = await Promise.all([
-        this.client.request("model/list", {}).catch(() => null),
-        this.client.request("config/read", {}).catch(() => null),
-      ]);
-      const cfg = cfgRes?.config || {};
-      if (cfg.model) defaultModel = String(cfg.model);
-      if (cfg.model_reasoning_effort) {
-        defaultEffort = String(cfg.model_reasoning_effort);
-      }
+    const [listRes, cfgRes] = await Promise.all([
+      this.client.request("model/list", {}),
+      this.client.request("config/read", {}),
+    ]);
+    const cfg = cfgRes?.config || {};
+    if (cfg.model) defaultModel = String(cfg.model);
+    if (cfg.model_reasoning_effort) {
+      defaultEffort = String(cfg.model_reasoning_effort);
+    }
 
-      const rawList = Array.isArray(listRes?.data) ? listRes.data : [];
-      for (const item of rawList) {
-        const id = String(item?.id || item?.model || "").trim();
-        if (!id || item?.hidden) continue;
-        const supportedEfforts = Array.isArray(item.supportedReasoningEfforts)
-          ? item.supportedReasoningEfforts
-              .map((e) =>
-                typeof e === "string" ? e : String(e?.reasoningEffort || "").trim(),
-              )
-              .filter(Boolean)
-          : ["low", "medium", "high", "xhigh"];
-        models.push({
-          id,
-          displayName: String(item.displayName || id),
-          description: item.description ? String(item.description) : "",
-          isDefault: Boolean(item.isDefault),
-          defaultEffort: item.defaultReasoningEffort
-            ? String(item.defaultReasoningEffort)
-            : supportedEfforts[0] || "medium",
-          supportedEfforts,
-        });
-      }
-      if (!defaultModel) {
-        const defEntry = models.find((m) => m.isDefault) || models[0];
-        if (defEntry) defaultModel = defEntry.id;
-      }
-      if (!defaultEffort) {
-        const matched = models.find((m) => m.id === defaultModel) || models[0];
-        if (matched) defaultEffort = matched.defaultEffort;
-      }
-    } catch {
-      // Non-fatal: degrade gracefully when client/mock does not expose model/list
+    const rawList = Array.isArray(listRes?.data) ? listRes.data : [];
+    for (const item of rawList) {
+      const id = String(item?.id || item?.model || "").trim();
+      if (!id || item?.hidden) continue;
+      const supportedEfforts = Array.isArray(item.supportedReasoningEfforts)
+        ? item.supportedReasoningEfforts
+            .map((e) =>
+              typeof e === "string" ? e : String(e?.reasoningEffort || "").trim(),
+            )
+            .filter(Boolean)
+        : ["low", "medium", "high", "xhigh"];
+      models.push({
+        id,
+        displayName: String(item.displayName || id),
+        description: item.description ? String(item.description) : "",
+        isDefault: Boolean(item.isDefault),
+        defaultEffort: item.defaultReasoningEffort
+          ? String(item.defaultReasoningEffort)
+          : supportedEfforts[0] || "medium",
+        supportedEfforts,
+      });
+    }
+    if (!defaultModel) {
+      const defEntry = models.find((m) => m.isDefault) || models[0];
+      if (defEntry) defaultModel = defEntry.id;
+    }
+    if (!defaultEffort) {
+      const matched = models.find((m) => m.id === defaultModel) || models[0];
+      if (matched) defaultEffort = matched.defaultEffort;
     }
 
     const catalog = {
@@ -3096,7 +3032,7 @@ export class SupervisorService {
   }
 
   _normalizeQuotaWindow(win) {
-    if (!win || typeof win !== "object") return null;
+    if (win?.usedPercent == null || !Number.isFinite(Number(win.usedPercent))) return null;
     const used = Math.max(0, Math.min(100, Number(win.usedPercent) || 0));
     const durationMins =
       win.windowDurationMins != null && Number.isFinite(Number(win.windowDurationMins))
@@ -3116,12 +3052,11 @@ export class SupervisorService {
 
   _normalizeAccountQuota(raw, fetchedAt = Date.now()) {
     if (!raw || typeof raw !== "object") return null;
-    const rl = raw.rateLimits && typeof raw.rateLimits === "object" ? raw.rateLimits : raw;
+    const rl = { ...raw.rateLimitsByLimitId?.codex, ...(raw.rateLimits ?? raw) };
     const primary = this._normalizeQuotaWindow(rl.primary);
     const secondary = this._normalizeQuotaWindow(rl.secondary);
     const rawCredits = rl.credits && typeof rl.credits === "object" ? rl.credits : null;
     const hasAnyData = Boolean(primary || secondary || rawCredits || rl.planType);
-    if (!hasAnyData) return null;
 
     const balanceStr =
       rawCredits?.balance != null ? String(rawCredits.balance).trim() : null;
@@ -3158,6 +3093,7 @@ export class SupervisorService {
       }
     }
 
+    if (!hasAnyData && !extraLimits.length) return null;
     const resetCreditsCount = Number(raw?.rateLimitResetCredits?.availableCount) || 0;
 
     return {
@@ -3185,18 +3121,12 @@ export class SupervisorService {
     try {
       const res = await this.client.request("account/rateLimits/read", {});
       const normalized = this._normalizeAccountQuota(res, now);
-      if (normalized) {
-        this._accountQuotaCache = {
-          expiresAt: now + 30_000,
-          data: normalized,
-        };
-        return normalized;
-      }
-    } catch {
-      // Non-fatal: e.g. API-key auth or mock clients without account/rateLimits/read
+      this._accountQuotaCache = { data: normalized, expiresAt: now + 30_000 };
+      return normalized;
+    } catch (err) {
+      if (force) throw err;
+      return { ...this._accountQuotaCache.data, stale: true, error: err.message };
     }
-
-    return this._accountQuotaCache.data || null;
   }
 
   _projectSupervisedMonitor(m, { includeDiff = true, lastDiffHash = null } = {}) {
@@ -3213,6 +3143,9 @@ export class SupervisorService {
       .filter((e) => String(e.type || "").startsWith("anomaly_"))
       .slice(-8);
 
+    const revertTurnId = m.activeTurnId || m.lastCompletedTurnId || m.turnHistory.at(-1)?.turnId;
+    const revertSnapshot = m.turnSnapshots.get(revertTurnId);
+    const worktreePath = m.worktreeInfo?.cleanedUp ? null : m.worktreeInfo?.worktreePath;
     const diffHash = m.diffHash || computeDiffHash(m.diffText);
     const diffUnchanged = Boolean(includeDiff && lastDiffHash && diffHash && lastDiffHash === diffHash);
 
@@ -3228,6 +3161,7 @@ export class SupervisorService {
       seq: m.seq,
       name: m.name || m.threadId.slice(0, 8),
       cwd: m.cwd,
+      diffRepoRoot: m.turnWorkspaces.get(m.diffTurnId)?.repoRoot,
       model: m.model,
       effort: m.effort || null,
       sandbox: m.sandbox,
@@ -3248,7 +3182,7 @@ export class SupervisorService {
       structuredDelivery: m.structuredDelivery,
       lastStructuredDelivery: m.lastStructuredDelivery || null,
       suggestHandoff: m.failureSignals.length >= 2,
-      canRevertFiles: m.turnSnapshots.size > 0,
+      canRevertFiles: Boolean(revertSnapshot?.available && (matchesSnapshotWorktree(revertSnapshot, worktreePath) || m.getTouchedFilesForTurn(revertTurnId).length)),
       worktree: m.worktreeInfo || null,
       reviewSourceThreadId: m.reviewSourceThreadId || null,
       lastReviewReport: m.lastReviewReport || null,
@@ -3345,16 +3279,14 @@ export class SupervisorService {
   ) {
     const [readRes, turnsRes] = await Promise.all([
       this.client
-        .request("thread/read", { threadId, includeTurns: false })
-        .catch(() => null),
+        .request("thread/read", { threadId, includeTurns: false }),
       this.client
         .request("thread/turns/list", {
           threadId,
           limit: 12,
           itemsView: "full",
           sortDirection: "desc",
-        })
-        .catch(() => ({ data: [] })),
+        }),
     ]);
 
     const t = readRes?.thread || {};
@@ -3678,6 +3610,7 @@ export class SupervisorService {
           mode: args.mode || this.defaultMode,
           prompt: args.prompt,
           message: args.message,
+          mentions: args.mentions,
         });
         return {
           ok: true,
@@ -3695,7 +3628,7 @@ export class SupervisorService {
           restoreFiles: Boolean(args.restoreFiles),
           reason: args.reason || "User reverted turn from Codex Live panel",
         });
-        return { ok: true, action, threadId, result: res };
+        return { ok: res.threadReverted && !res.partialFailure, error: res.warning, action, threadId, result: res };
       }
 
       case "compact": {
@@ -3743,7 +3676,7 @@ export class SupervisorService {
           commitMessage: args.message || null,
           cleanup: args.cleanup ?? true,
         });
-        return { ok: Boolean(res.merged), action, threadId, error: res.error || null, result: res };
+        return { ok: res.merged && !res.cleanupError, action, threadId, error: res.error || res.cleanupError, result: res };
       }
 
       case "worktree_remove": {
@@ -3751,9 +3684,9 @@ export class SupervisorService {
         const res = await this.manageWorktree({
           threadId,
           action: "remove",
-          force: true,
+          force: Boolean(args.force),
         });
-        return { ok: true, action, threadId, result: res };
+        return { error: res.branchError, ok: !res.branchError, action, threadId, result: res };
       }
 
       case "attach": {
@@ -3822,7 +3755,7 @@ export class SupervisorService {
           ok: true,
           action,
           threadId,
-          result: { threadId, interruptedTurnId: targetTurnId },
+          result: { threadId, interruptedTurnId: targetTurnId, stoppedConfirmed: false },
         };
       }
 

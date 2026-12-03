@@ -14,6 +14,7 @@ import {
 } from "../ui/src/formatters.mjs";
 import {
   acceptSnapshot,
+  acknowledgeDiffComments,
   beginThreadSwitch,
   clusterThreadsByProject,
   commitThreadRedirect,
@@ -573,4 +574,39 @@ describe("Codex Live UI selection & stale-snapshot guard (Priority 1)", () => {
       );
     }
   });
+});
+
+it("decodes quoted UTF-8 paths and binds comments to the displayed diff revision", () => {
+  const diff = 'diff --git "a/\\346\\226\\207" "b/\\346\\226\\207"\n@@ -4 +7 @@\n--- old\n+++ notes.txt';
+  const [section] = splitUnifiedDiffByFile(diff);
+  assert.equal(section.file, "文");
+  assert.equal(section.added, 1);
+  assert.equal(section.removed, 1);
+  const html = renderGitHubDiffTable(section.lines, { file: "文", diffHash: "new", comments: [
+    { file: "文", sectionIndex: 0, diffHash: "old", body: "misplaced" },
+    { file: "other", sectionIndex: 0, diffHash: "new", body: "misplaced" },
+  ] });
+  assert.doesNotMatch(html, /misplaced/);
+  assert.match(html, /data-old-line="4"/);
+  assert.match(html, /data-new-line="7"/);
+  assert.equal(formatCommentLineRange({ segments: [{ line: 1 }, { line: 90 }] }), "L1, L90");
+});
+
+it("rejects older sequence numbers within the selected epoch", () => {
+  const state = createMonitorUiState();
+  const snapshot = seq => ({ selected: { threadId: "t", seq }, threads: [{ id: "t" }] });
+  assert.ok(acceptSnapshot(state, snapshot(4)).accepted);
+  assert.equal(acceptSnapshot(state, snapshot(3)).reason, "stale_seq");
+  assert.equal(state.snapshot.selected.seq, 4);
+});
+
+it("acknowledges only delivered comment IDs in the originating thread", () => {
+  const state = createMonitorUiState();
+  const sent = [{ id: "sent" }];
+  state.diffCommentsByThread.set("a", [...sent, { id: "added-during-send" }]);
+  state.activeDiffComment = { threadId: "b" };
+  state.diffCommentDraft = "still typing";
+  acknowledgeDiffComments(state, "a", sent);
+  assert.deepEqual(state.diffCommentsByThread.get("a"), [{ id: "added-during-send" }]);
+  assert.equal(state.diffCommentDraft, "still typing");
 });

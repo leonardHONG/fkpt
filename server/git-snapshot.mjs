@@ -25,38 +25,28 @@ function splitNullSeparated(str) {
 
 function resolveCanonicalPath(targetPath) {
   const resolved = path.resolve(targetPath);
-  const tail = [];
-  let cursor = resolved;
-  while (true) {
-    try {
-      if (fs.existsSync(cursor)) {
-        const real = fs.realpathSync(cursor);
-        return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
-      }
-    } catch {
-      return resolved;
-    }
-    const parent = path.dirname(cursor);
-    if (parent === cursor) return resolved;
-    tail.push(path.basename(cursor));
-    cursor = parent;
-  }
+  if (fs.existsSync(resolved)) return fs.realpathSync(resolved);
+  const parent = path.dirname(resolved);
+  if (parent === resolved) return resolved;
+  return path.join(resolveCanonicalPath(parent), path.basename(resolved));
 }
 
-function normalizeRepoRelativePath(repoRoot, rawPath, baseCwd = repoRoot) {
-  if (!rawPath || typeof rawPath !== "string") return null;
-  const trimmed = rawPath.trim().replaceAll("\\", "/");
-  if (!trimmed) return null;
-  const realRoot = resolveCanonicalPath(repoRoot);
-  const realBase = resolveCanonicalPath(baseCwd || repoRoot);
-  const abs = path.isAbsolute(trimmed)
-    ? resolveCanonicalPath(trimmed)
-    : resolveCanonicalPath(path.resolve(realBase, trimmed));
-  const rel = path.relative(realRoot, abs).replaceAll("\\", "/");
-  if (!rel || rel === "." || rel.startsWith("..") || rel === ".git" || rel.startsWith(".git/")) {
-    return null;
-  }
-  return rel;
+function fingerprint(abs, algorithm) {
+  const stat = fs.lstatSync(abs, { throwIfNoEntry: false });
+  if (!stat) return null;
+  if (!stat.isFile() && !stat.isSymbolicLink()) return undefined;
+  const bytes = stat.isSymbolicLink() ? fs.readlinkSync(abs, { encoding: "buffer" }) : fs.readFileSync(abs);
+  const mode = stat.isSymbolicLink() ? "120000" : stat.mode & 0o111 ? "100755" : "100644";
+  const hash = crypto.createHash(algorithm).update("blob " + bytes.length + "\0").update(bytes).digest("hex");
+  return mode + ":" + hash;
+}
+
+export function capturePathFingerprint(snapshot, abs) {
+  if (!snapshot?.repoRoot || !abs.startsWith(snapshot.repoRoot + path.sep) ||
+      resolveCanonicalPath(path.dirname(abs)) !== path.dirname(abs)) return undefined;
+  const rel = path.relative(snapshot.repoRoot, abs);
+  if (rel.split(path.sep).includes(".git")) return undefined;
+  return fingerprint(abs, snapshot.algorithm ?? (snapshot.treeSha.length === 64 ? "sha256" : "sha1"));
 }
 
 function pruneEmptyParents(absFilePath, repoRoot) {
@@ -99,35 +89,30 @@ export async function verifyWorkspaceSnapshot(snapshot) {
   }
 }
 
-/**
- * Capture a zero-intrusion snapshot of the entire non-ignored workspace state
- * (both tracked modifications and existing untracked files) using a temporary
- * GIT_INDEX_FILE. Never mutates `.git/index`, working tree, or `git stash list`.
- */
-export async function captureWorkspaceSnapshot(cwd) {
-  if (!cwd) return { available: false, reason: "no_cwd" };
-  const resolvedCwd = resolveCanonicalPath(cwd);
-  if (!fs.existsSync(resolvedCwd)) {
-    return { available: false, reason: "cwd_not_found" };
-  }
-
-  let repoRoot;
-  let gitDir;
+export async function identifyWorkspace(cwd) {
+  if (!cwd || !fs.existsSync(cwd)) return { available: false, reason: "cwd_not_found" };
+  const resolved = fs.realpathSync(cwd);
   try {
-    const topRes = await runGit(["rev-parse", "--show-toplevel"], resolvedCwd);
-    repoRoot = resolveCanonicalPath(topRes.stdout.trim());
-    const dirRes = await runGit(["rev-parse", "--git-dir"], repoRoot);
-    gitDir = path.resolve(repoRoot, dirRes.stdout.trim());
-  } catch {
-    return { available: false, reason: "not_a_git_repo" };
+    const { stdout } = await runGit(["rev-parse", "--show-object-format", "--absolute-git-dir", "--show-toplevel"], resolved);
+    const [algorithm, gitDir, repoRoot] = stdout.trimEnd().split("\n");
+    return { cwd: resolved, repoRoot, gitDir, algorithm };
+  } catch (err) {
+    return { available: false, reason: err.message };
   }
+}
+
+/** Capture tracked and non-ignored workspace contents without changing the real index. */
+export async function captureWorkspaceSnapshot(cwd, workspace = null) {
+  const identity = workspace ?? await identifyWorkspace(cwd);
+  if (!identity.repoRoot) return identity;
+  const { cwd: resolvedCwd, repoRoot, gitDir, algorithm } = identity;
 
   let headSha = null;
   try {
-    const headRes = await runGit(["rev-parse", "--verify", "HEAD"], repoRoot);
+    const headRes = await runGit(["rev-parse", "-q", "--verify", "HEAD"], repoRoot);
     headSha = headRes.stdout.trim();
-  } catch {
-    headSha = null;
+  } catch (err) {
+    if (err.code !== 1) throw err;
   }
 
   const tmpIndex = path.join(
@@ -154,6 +139,7 @@ export async function captureWorkspaceSnapshot(cwd) {
 
     return {
       available: true,
+      algorithm,
       repoRoot,
       cwd: resolvedCwd,
       cwdRel: path.relative(repoRoot, resolvedCwd).replaceAll("\\", "/"),
@@ -179,22 +165,16 @@ export async function captureWorkspaceSnapshot(cwd) {
 /**
  * Restore workspace files back to an earlier snapshot captured by `captureWorkspaceSnapshot`.
  *
- * Safety modes:
- *   - `isolatedWorktree: true` (or explicit `allowSharedCheckoutRestore: true`):
- *     Full worktree restore using a temporary GIT_INDEX_FILE, removing ONLY post-snapshot
- *     non-ignored files while preserving `.env`, `node_modules`, and pre-existing files.
- *   - `isolatedWorktree: false` (shared checkout, default when no task worktree):
- *     Scoped restore ONLY touches `touchedPaths` written by this task so edits and new files
- *     from sibling windows/sessions in the same checkout are NEVER clobbered or deleted.
+ * Full restore requires an exact canonical match with the task worktree.
  */
-export async function restoreWorkspaceSnapshot(
-  snapshot,
-  {
-    isolatedWorktree = true,
-    touchedPaths = null,
-    allowSharedCheckoutRestore = false,
-  } = {},
-) {
+export function matchesSnapshotWorktree(snapshot, worktreePath) {
+  return Boolean(snapshot?.repoRoot && worktreePath && fs.existsSync(worktreePath) && fs.existsSync(snapshot.repoRoot) &&
+    fs.realpathSync(worktreePath) === fs.realpathSync(snapshot.repoRoot));
+}
+
+export async function restoreWorkspaceSnapshot(snapshot, {
+  worktreePath, touchedPaths = [], expectedContents = new Map(), preflight = false,
+} = {}) {
   const check = await verifyWorkspaceSnapshot(snapshot);
   if (!check.valid) {
     throw new Error(check.reason || "No valid workspace snapshot available to restore.");
@@ -209,22 +189,19 @@ export async function restoreWorkspaceSnapshot(
   try {
     // 1. Enumerate every file that existed in the snapshot tree
     const snapTreeRes = await runGit(
-      ["ls-tree", "-r", "--name-only", "-z", treeSha],
+      ["ls-tree", "-r", "-z", treeSha],
       repoRoot,
     );
-    const snapshotFiles = new Set(splitNullSeparated(snapTreeRes.stdout));
+    const snapshotFiles = new Map(splitNullSeparated(snapTreeRes.stdout).map(entry => {
+      const tab = entry.indexOf("\t");
+      const [mode, , sha] = entry.slice(0, tab).split(" ");
+      return [entry.slice(tab + 1), mode + ":" + sha];
+    }));
     const env = { GIT_INDEX_FILE: tmpIndex };
 
     // Shared-checkout scoped mode: NEVER touch files outside this task's write set
-    if (!isolatedWorktree && !allowSharedCheckoutRestore) {
-      const normalizedTouched = [
-        ...new Set(
-          (Array.isArray(touchedPaths) ? touchedPaths : [])
-            .map((p) => normalizeRepoRelativePath(repoRoot, p, snapshot.cwd || repoRoot))
-            .filter(Boolean),
-        ),
-      ];
-
+    if (!matchesSnapshotWorktree(snapshot, worktreePath)) {
+      const normalizedTouched = [...new Set(touchedPaths.map(p => path.relative(repoRoot, path.resolve(snapshot.cwd, p))))];
       if (normalizedTouched.length === 0) {
         return {
           restored: false,
@@ -241,7 +218,24 @@ export async function restoreWorkspaceSnapshot(
 
       const toCheckout = [];
       const toRemove = [];
+      const conflicts = [];
       for (const relPath of normalizedTouched) {
+        const abs = path.resolve(repoRoot, relPath);
+        if (!relPath || relPath === ".." || relPath.startsWith("../") || relPath.split("/").includes(".git") ||
+            resolveCanonicalPath(path.dirname(abs)) !== path.dirname(abs)) {
+          conflicts.push(relPath);
+          continue;
+        }
+        const current = capturePathFingerprint(snapshot, abs);
+        if (current === undefined) {
+          conflicts.push(relPath);
+          continue;
+        }
+        if (current === (snapshotFiles.get(relPath) ?? null)) continue;
+        if (expectedContents.get(abs) !== current) {
+          conflicts.push(relPath);
+          continue;
+        }
         if (snapshotFiles.has(relPath)) {
           toCheckout.push(relPath);
         } else {
@@ -249,6 +243,8 @@ export async function restoreWorkspaceSnapshot(
         }
       }
 
+      if (conflicts.length) return { restored: false, mode: "scoped", conflicts, reason: "Conflicting workspace paths: " + conflicts.join(", ") };
+      if (preflight) return { ready: true };
       if (toCheckout.length > 0) {
         await runGit(["read-tree", treeSha], repoRoot, env);
         await runGit(["checkout-index", "-f", "--", ...toCheckout], repoRoot, env);
@@ -259,7 +255,7 @@ export async function restoreWorkspaceSnapshot(
       for (const relPath of toRemove) {
         const absPath = path.resolve(repoRoot, relPath);
         if (!absPath.startsWith(repoPrefix)) continue;
-        if (fs.existsSync(absPath)) {
+        if (fs.lstatSync(absPath, { throwIfNoEntry: false })) {
           fs.rmSync(absPath, { force: true });
           removedNewFiles.push(relPath);
           pruneEmptyParents(absPath, repoRoot);
@@ -279,6 +275,7 @@ export async function restoreWorkspaceSnapshot(
       };
     }
 
+    if (preflight) return { ready: true };
     // Full worktree restore mode
     const [trackedNowRes, untrackedNowRes] = await Promise.all([
       runGit(["ls-files", "-z"], repoRoot),
@@ -304,7 +301,7 @@ export async function restoreWorkspaceSnapshot(
       ) {
         continue;
       }
-      if (fs.existsSync(absPath)) {
+      if (fs.lstatSync(absPath, { throwIfNoEntry: false })) {
         fs.rmSync(absPath, { force: true });
         removedNewFiles.push(relPath);
         pruneEmptyParents(absPath, repoRoot);

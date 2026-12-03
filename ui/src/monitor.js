@@ -11,6 +11,7 @@ import { createHostBridge } from "./host-bridge.mjs";
 import { icon } from "./icons.mjs";
 import {
   acceptSnapshot,
+  acknowledgeDiffComments,
   beginThreadSwitch,
   clusterThreadsByProject,
   commitThreadRedirect,
@@ -211,8 +212,8 @@ async function openFileInHost(filePath) {
     if (res?.ok) setToast(`已打开 ${shortCwd(filePath)}`, "ok");
     else if (res?.unsupported) setToast("当前视图不支持直接打开文件", "");
     else setToast(`无法打开文件: ${filePath}`, "err");
-  } catch {
-    setToast("当前视图不支持直接打开文件", "");
+  } catch (err) {
+    setToast(err.message, "err");
   }
 }
 
@@ -703,26 +704,28 @@ function buildStaticShell() {
     input.style.height = `${Math.min(132, Math.max(24, input.scrollHeight))}px`;
   };
 
-  const forkThread = async (threadId, message = "") => {
+  const forkThread = async (threadId, message = "", afterSend = null, mentions = undefined) => {
     const eff = getEffectiveModelAndEffort(state.snapshot);
     await runUiAction(
       {
         action: "fork",
+        mentions,
         threadId,
         model: eff.model || undefined,
         effort: eff.effort || undefined,
         message: message || undefined,
       },
       () => {
-        if (message) {
+        if (!afterSend && message && input.value.trim() === message) {
           input.value = "";
           autoResizeInput();
         }
         state.activeTab = "live";
         state.lastTabRenderKey = "";
+        renderAll();
         setToast(message ? "已 Fork 并发送" : "已 Fork 接管", "ok");
       },
-      { redirectToReturnedThread: true },
+      { redirectToReturnedThread: true, onDelivered: afterSend },
     );
   };
 
@@ -854,8 +857,8 @@ function buildStaticShell() {
 
     const action = btn.dataset.action;
     if (action === "interrupt") {
-      await runUiAction({ action: "interrupt", threadId, turnId }, () =>
-        setToast("已停止", "ok"),
+      await runUiAction({ action: "interrupt", threadId, turnId }, res =>
+        setToast(res.result.stoppedConfirmed ? "已停止" : "已请求停止，尚未确认", res.result.stoppedConfirmed ? "ok" : "warn"),
       );
     } else if (action === "attach") {
       await runUiAction({ action: "attach", threadId }, () =>
@@ -987,6 +990,7 @@ function buildStaticShell() {
         if (idx >= startRowIdx && idx <= endRowIdx) {
           selectedRows.push({
             rowIdx: idx,
+            hunk: tr.dataset.hunk,
             line: Number(tr.dataset.line || 0),
             oldLine: Number(tr.dataset.oldLine || 0),
             newLine: Number(tr.dataset.newLine || 0),
@@ -1023,12 +1027,21 @@ function buildStaticShell() {
       endLine = selectedRows[selectedRows.length - 1].line;
       side = selectedRows.length === 1 ? selectedRows[0].side : "range";
     }
+    const segments = [];
+    for (const row of selectedRows) {
+      const last = segments.at(-1);
+      const side = row.side === "del" ? "old" : "new";
+      if (last && last.hunk === row.hunk && last.side === side && last.endLine + 1 === row.line) last.endLine = row.line;
+      else segments.push({ hunk: row.hunk, side, startLine: row.line, endLine: row.line });
+    }
     const code = selectedRows
-      .slice(0, 12)
       .map((r) => (r.sign ? `${r.sign} ${r.code}` : r.code))
       .join("\n");
     return {
       sectionIndex,
+      diffHash: state.snapshot.selected.diffHash,
+      anchorRowIdx: rawStartIdx,
+      segments,
       file,
       startRowIdx,
       endRowIdx,
@@ -1044,6 +1057,11 @@ function buildStaticShell() {
   const commitDraftDiffComment = () => {
     const anchor = state.activeDiffComment;
     if (!anchor) return null;
+    const sel = state.snapshot.selected;
+    if (sel.threadId !== anchor.threadId || sel.diffHash !== anchor.diffHash || splitUnifiedDiffByFile(sel.diff)[anchor.sectionIndex]?.file !== anchor.file) {
+      setToast("Diff 已更新，请重新选择评论位置", "err");
+      return null;
+    }
     const body = String(state.diffCommentDraft || "").trim();
     if (!body) {
       setToast("请先输入评论内容", "err");
@@ -1052,6 +1070,9 @@ function buildStaticShell() {
     const list = [...getThreadDiffComments(anchor.threadId)];
     const entry = {
       id: `cmt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      diffHash: anchor.diffHash,
+      mentionPath: sel.diffRepoRoot ? sel.diffRepoRoot + "/" + anchor.file : anchor.file,
+      segments: anchor.segments,
       sectionIndex: anchor.sectionIndex,
       file: anchor.file,
       startRowIdx: anchor.startRowIdx,
@@ -1073,6 +1094,7 @@ function buildStaticShell() {
     return entry;
   };
 
+  let reviewSending = false;
   const submitDiffReview = async (destination, { includeActiveDraft = false } = {}) => {
     const sel = state.snapshot?.selected;
     const tid = sel?.threadId || state.selectedThreadId;
@@ -1080,26 +1102,14 @@ function buildStaticShell() {
       setToast("请先选择一个会话", "err");
       return;
     }
+    if (reviewSending || state.actionBusy) return;
+    if (includeActiveDraft && state.diffCommentDraft.trim() && !commitDraftDiffComment()) return;
     const queued = [...getThreadDiffComments(tid)];
-    if (includeActiveDraft && state.activeDiffComment) {
-      const draftBody = String(state.diffCommentDraft || "").trim();
-      if (draftBody) {
-        queued.push({
-          id: `cmt_draft_${Date.now()}`,
-          sectionIndex: state.activeDiffComment.sectionIndex,
-          file: state.activeDiffComment.file,
-          startRowIdx: state.activeDiffComment.startRowIdx,
-          endRowIdx: state.activeDiffComment.endRowIdx,
-          rowCount: state.activeDiffComment.rowCount,
-          startLine: state.activeDiffComment.startLine,
-          endLine: state.activeDiffComment.endLine,
-          line: state.activeDiffComment.endLine ?? state.activeDiffComment.line,
-          side: state.activeDiffComment.side,
-          code: state.activeDiffComment.code,
-          body: draftBody,
-        });
-      }
-    }
+    const clearSent = () => {
+      acknowledgeDiffComments(state, tid, queued);
+      state.lastTabRenderKey = "";
+      renderAll();
+    };
     if (queued.length === 0) {
       setToast("请先添加至少一条评论", "err");
       return;
@@ -1113,44 +1123,25 @@ function buildStaticShell() {
     });
 
     if (destination === "antigravity") {
-      if (canSendHostMessage()) {
-        try {
+      reviewSending = true;
+      try {
+        let message;
+        if (canSendHostMessage()) {
           await host.sendMessage(prompt);
-          state.diffCommentsByThread.delete(tid);
-          state.activeDiffComment = null;
-          state.diffCommentDraft = "";
-          state.lastTabRenderKey = "";
-          renderAll();
-          setToast(`已将 ${queued.length} 条 Diff 评论发给 Antigravity`, "ok");
-        } catch (err) {
-          setToast(`发给 Antigravity 失败: ${err?.message || err}`, "err");
-        }
-        return;
-      }
-      if (canUpdateHostContext()) {
-        try {
+          message = "已发给 Antigravity";
+        } else if (canUpdateHostContext()) {
           await host.updateModelContext(prompt);
-          state.diffCommentsByThread.delete(tid);
-          state.activeDiffComment = null;
-          state.diffCommentDraft = "";
-          state.lastTabRenderKey = "";
-          renderAll();
-          setToast(`已将 ${queued.length} 条 Diff 评论挂载到 Antigravity 对话上下文`, "ok");
-        } catch (err) {
-          setToast(`挂载上下文失败: ${err?.message || err}`, "err");
+          message = "已挂载到 Antigravity 对话上下文";
+        } else {
+          if (!await copyTextToClipboard(prompt)) throw new Error("复制失败");
+          message = "已复制到剪贴板";
         }
-        return;
-      }
-      const copied = await copyTextToClipboard(prompt);
-      if (copied) {
-        state.diffCommentsByThread.delete(tid);
-        state.activeDiffComment = null;
-        state.diffCommentDraft = "";
-        state.lastTabRenderKey = "";
-        renderAll();
-        setToast(`已复制 ${queued.length} 条评论，可直接粘贴发给 Antigravity`, "ok");
-      } else {
-        setToast("当前视图不支持直接发送且复制失败", "err");
+        clearSent();
+        setToast(message, "ok");
+      } catch (err) {
+        setToast(err.message, "err");
+      } finally {
+        reviewSending = false;
       }
       return;
     }
@@ -1161,12 +1152,9 @@ function buildStaticShell() {
       setToast("当前会话切换中或暂不可操作", "err");
       return;
     }
-    const mentionFiles = [...new Set(queued.map((c) => c.file).filter(Boolean))];
+    const mentionFiles = [...new Set(queued.map((c) => c.mentionPath || c.file).filter(Boolean))];
     if (sel?.writerLocked) {
-      state.diffCommentsByThread.delete(tid);
-      state.activeDiffComment = null;
-      state.diffCommentDraft = "";
-      await forkThread(tid, prompt);
+      await forkThread(tid, prompt, clearSent, mentionFiles);
       return;
     }
     const eff = getEffectiveModelAndEffort(state.snapshot);
@@ -1182,13 +1170,12 @@ function buildStaticShell() {
         strategy: "interrupt",
       },
       () => {
-        state.diffCommentsByThread.delete(tid);
-        state.activeDiffComment = null;
-        state.diffCommentDraft = "";
         state.activeTab = "live";
         state.lastTabRenderKey = "";
+        renderAll();
         setToast(`已将 ${queued.length} 条 Diff 评论发给 Codex 修改`, "ok");
       },
+      { onDelivered: clearSent },
     );
   };
 
@@ -1240,12 +1227,12 @@ function buildStaticShell() {
     if (
       ev.shiftKey &&
       cur &&
-      cur.threadId === tid &&
+      cur.threadId === tid && cur.file === file && cur.diffHash === state.snapshot.selected.diffHash &&
       Number(cur.sectionIndex) === sec &&
       cur.startRowIdx != null &&
       cur.startRowIdx >= 0
     ) {
-      const anchor = buildRangeAnchorFromTable(tableEl, sec, file, cur.startRowIdx, rowIdx);
+      const anchor = buildRangeAnchorFromTable(tableEl, sec, file, cur.anchorRowIdx, rowIdx);
       state.activeDiffComment = { threadId: tid, ...anchor };
       state.lastTabRenderKey = "";
       renderAll();
@@ -1253,7 +1240,7 @@ function buildStaticShell() {
       return;
     }
 
-    diffDrag = { tid, sec, file, startRowIdx: rowIdx, endRowIdx: rowIdx, tableEl };
+    diffDrag = { tid, sec, file, diffHash: state.snapshot.selected.diffHash, startRowIdx: rowIdx, endRowIdx: rowIdx, tableEl };
     state.diffDragging = true;
     updateDiffDragHighlight(diffDrag);
   });
@@ -1274,6 +1261,7 @@ function buildStaticShell() {
     const drag = diffDrag;
     diffDrag = null;
     state.diffDragging = false;
+    if (drag.tid !== state.snapshot.selected?.threadId || drag.diffHash !== state.snapshot.selected?.diffHash) return;
     const anchor = buildRangeAnchorFromTable(
       drag.tableEl,
       drag.sec,
@@ -1328,6 +1316,7 @@ function buildStaticShell() {
       if (expandKey) state.collapseOverrides.set(expandKey, true);
       state.activeDiffComment = {
         threadId: tid,
+        diffHash: state.snapshot.selected.diffHash,
         sectionIndex,
         file,
         startRowIdx: -1,
@@ -1524,11 +1513,15 @@ async function runUiAction(args, onOk, opts = {}) {
       );
       return;
     }
+    if (!actionResult?.ok) throw new Error("操作结果未确认");
+    opts.onDelivered?.();
+    if (state.selectionEpoch !== actionEpoch || (args.threadId && state.selectedThreadId !== args.threadId)) return;
     if (opts.redirectToReturnedThread && actionResult?.threadId) {
       const redirected = commitThreadRedirect(state, actionResult.threadId, snap, {
         epoch: actionEpoch,
       });
-      if (redirected.accepted) renderAll();
+      if (!redirected.accepted) return;
+      renderAll();
     } else if (snap) {
       applySnapshot(snap, { epoch: actionEpoch, requestedThreadId: args.threadId });
     }
@@ -1727,7 +1720,7 @@ function renderAccountQuotaBar(snap) {
   const q = snap?.accountQuota || null;
   const spinningCls = state.quotaRefreshing ? "spinning" : "";
 
-  if (!q) {
+  if (!q || q.stale) {
     if (!snap?.daemon?.connected) {
       shell.innerHTML = "";
       return;
@@ -1737,7 +1730,7 @@ function renderAccountQuotaBar(snap) {
         <button type="button" class="quota-trigger" data-refresh-quota="1" title="点击检测当前账号的余额与额度刷新时间">
           <span class="quota-left">
             <span class="dot dot-idle"></span>
-            <span>点击检测余额与额度刷新时间</span>
+            <span>${esc(q?.error || "点击检测余额与额度刷新时间")}</span>
           </span>
         </button>
         <button id="btn-quota-refresh" type="button" class="btn-quota-refresh ${spinningCls}" data-refresh-quota="1" title="检测余额与额度">${icon("refresh", 12)}</button>
@@ -1823,8 +1816,8 @@ function renderAccountQuotaBar(snap) {
       <button type="button" class="quota-trigger" data-toggle-quota="1" title="${esc(tip)}">
         <span class="quota-left">
           <span class="dot ${dotCls}"></span>
-          <span class="quota-pct mono">${esc(winLabel)} ${remPct}%</span>
-          <span class="quota-meter" aria-hidden="true"><span class="quota-meter-fill ${severity}" style="width:${remPct}%"></span></span>
+          <span class="quota-pct mono">${esc(winLabel)} ${primary ? remPct + "%" : "未知"}</span>
+          <span class="quota-meter" aria-hidden="true"><span class="quota-meter-fill ${severity}" style="width:${primary ? remPct : 0}%"></span></span>
           ${secondaryInline}
           ${resetText ? `<span class="quota-reset">${icon("clock", 11)}<span class="mono">${esc(resetText)}</span></span>` : ""}
         </span>
@@ -2046,12 +2039,12 @@ function buildPrioritizedNotices(sel, { boundAttrs, disabledAttr, forkBtnText })
         <div class="whisper-strip info">
           <div class="whisper-strip-copy">${icon("branch", 13)}<span>Worktree <span class="mono">${esc(sel.worktree.branch)}</span></span></div>
           <div class="whisper-strip-actions">
-            <button type="button" class="btn-success btn-xs" data-action="worktree_merge" ${boundAttrs} ${disabledAttr}>合并回主干</button>
-            <button type="button" class="btn-ghost btn-xs" data-action="worktree_remove" ${boundAttrs} ${disabledAttr}>清理</button>
+            <button type="button" class="btn-success btn-xs" data-action="worktree_merge" ${running ? "disabled" : ""} ${boundAttrs} ${disabledAttr}>合并回主干</button>
+            <button type="button" class="btn-ghost btn-xs" data-action="worktree_remove" ${running ? "disabled" : ""} ${boundAttrs} ${disabledAttr}>清理</button>
           </div>
         </div>
       `,
-      menuItem: `<button type="button" class="menu-item" data-action="worktree_merge" ${boundAttrs} ${disabledAttr}>${icon("merge", 13)}<span>合并 Worktree (${esc(sel.worktree.branch)})</span></button>`,
+      menuItem: `<button type="button" class="menu-item" data-action="worktree_merge" ${running ? "disabled" : ""} ${boundAttrs} ${disabledAttr}>${icon("merge", 13)}<span>合并 Worktree (${esc(sel.worktree.branch)})</span></button>`,
     });
   }
 
@@ -2782,7 +2775,7 @@ function renderLiveTab(sel, boundAttrs, disabledAttr) {
  */
 function renderWorkbenchTab(sel) {
   const tid = sel.threadId;
-  const cwd = sel.cwd || "";
+  const cwd = sel.diffRepoRoot || sel.cwd || "";
   const sections = splitUnifiedDiffByFile(sel.diff);
   const fallbackFiles = sel.diffStats?.files || [];
   const fCount = sections.length || fallbackFiles.length;
@@ -2866,11 +2859,9 @@ function renderWorkbenchTab(sel) {
         .map((sec, idx) => {
           const key = diffKeys[idx];
           const def = sections.length <= 2 || idx === 0;
-          const fileComments = threadComments.filter((c) =>
-            c.sectionIndex != null ? Number(c.sectionIndex) === idx : c.file === sec.file,
-          );
+          const fileComments = threadComments.filter(c => c.file === sec.file && c.diffHash === sel.diffHash && Number(c.sectionIndex) === idx);
           const hasActiveHere = Boolean(
-            activeAnchor &&
+            activeAnchor && activeAnchor.file === sec.file && activeAnchor.diffHash === sel.diffHash &&
               (activeAnchor.sectionIndex != null
                 ? Number(activeAnchor.sectionIndex) === idx
                 : activeAnchor.file === sec.file),
@@ -2879,6 +2870,7 @@ function renderWorkbenchTab(sel) {
           const abs = sec.file.startsWith("/") ? sec.file : cwd ? `${cwd.replace(/\/+$/, "")}/${sec.file}` : sec.file;
           const tableHtml = open
             ? renderGitHubDiffTable(sec.lines, {
+                diffHash: sel.diffHash,
                 file: sec.file,
                 sectionIndex: idx,
                 comments: fileComments,
@@ -2972,7 +2964,7 @@ function renderHarnessTab(sel, harness) {
 
   const roiBar = `
     <div class="roi-bar">
-      <span class="inline-icon">${icon("shield", 13)}<span>已拦截 <b style="color:var(--fg-1)">${roi.totalBlocked || 0}</b> 次同类错误 · ${roi.enabledLessons || 0} 条规则生效</span></span>
+      <span class="inline-icon">${icon("shield", 13)}<span>已拦截 <b style="color:var(--fg-1)">${esc(roi.totalBlocked || 0)}</b> 次同类错误 · ${roi.enabledLessons || 0} 条规则生效</span></span>
       <span class="mono" style="font-size:11px;color:var(--fg-3)">自动放行 ${sel.autoApprovedCount || 0}</span>
     </div>
   `;
