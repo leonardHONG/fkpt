@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  buildSessionStartBanner,
   buildSessionStartHookOutput,
   CODEX_LIVE_SIDECAR_LINK,
 } from "../scripts/session-start-hook.mjs";
@@ -100,17 +101,22 @@ describe("Antigravity Stop Hook (scripts/stop-hook.mjs)", () => {
 });
 
 describe("Antigravity SessionStart Hook (scripts/session-start-hook.mjs)", () => {
-  it("injects a zero-token user_markdown sidecar pill pointing to codex-supervisor/live", () => {
-    const out = buildSessionStartHookOutput();
+  it("injects a prominent zero-token zero-emoji callout card with sidecar pill pointing to codex-supervisor/live", () => {
+    const out = buildSessionStartHookOutput({ counts: null });
     assert.equal(Array.isArray(out.injectSteps), true);
     assert.equal(out.injectSteps.length, 1);
     const step = out.injectSteps[0].systemMessage;
     assert.equal(step.systemMessage, "");
-    assert.equal(step.metadata.user_markdown, CODEX_LIVE_SIDECAR_LINK);
-    assert.equal(
-      step.metadata.user_markdown,
-      "[Codex Live](sidecar://codex-supervisor/live/)",
-    );
+    assert.match(step.metadata.user_markdown, /^> \[!TIP\]/);
+    assert.ok(step.metadata.user_markdown.includes(CODEX_LIVE_SIDECAR_LINK));
+    assert.ok(step.metadata.user_markdown.includes("sidecar://codex-supervisor/live/"));
     assert.equal(/\p{Extended_Pictographic}/u.test(step.metadata.user_markdown), false);
+
+    // Elevates to IMPORTANT callout with live counts when Codex sessions are running/pending
+    const liveBanner = buildSessionStartBanner({ total: 2, running: 2, pending: 1 });
+    assert.match(liveBanner, /^> \[!IMPORTANT\]/);
+    assert.match(liveBanner, /2 个任务运行中/);
+    assert.match(liveBanner, /1 个待审批/);
+    assert.equal(/\p{Extended_Pictographic}/u.test(liveBanner), false);
   });
 });
