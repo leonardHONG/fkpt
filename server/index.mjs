@@ -98,6 +98,10 @@ export const TOOL_DEFINITIONS = [
           type: "string",
           description: "Optional model override for Codex (omit to use local Codex default).",
         },
+        effort: {
+          type: "string",
+          description: "Optional baseline reasoning effort for this session (e.g., low, medium, high, xhigh, max). Individual `codex_dispatch` turns can override effort temporarily and automatically revert to this baseline.",
+        },
         serviceTier: {
           type: "string",
           enum: ["default", "flex", "priority"],

@@ -380,6 +380,42 @@ function normalizeSemverTag(v) {
   return clean || null;
 }
 
+export function compareSemver(a, b) {
+  const pa = normalizeSemverTag(a);
+  const pb = normalizeSemverTag(b);
+  if (!pa || !pb) return null;
+  const re = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$/;
+  const ma = pa.match(re);
+  const mb = pb.match(re);
+  if (!ma || !mb) return null;
+  for (let i = 1; i <= 3; i += 1) {
+    const diff = Number(ma[i]) - Number(mb[i]);
+    if (diff !== 0) return diff < 0 ? -1 : 1;
+  }
+  const preA = ma[4] || null;
+  const preB = mb[4] || null;
+  if (!preA && !preB) return 0;
+  if (preA && !preB) return -1; // prerelease < release
+  if (!preA && preB) return 1;
+  const partsA = preA.split(".");
+  const partsB = preB.split(".");
+  const len = Math.max(partsA.length, partsB.length);
+  for (let i = 0; i < len; i += 1) {
+    const xa = partsA[i];
+    const xb = partsB[i];
+    if (xa === undefined) return -1;
+    if (xb === undefined) return 1;
+    const na = /^\d+$/.test(xa) ? Number(xa) : null;
+    const nb = /^\d+$/.test(xb) ? Number(xb) : null;
+    if (na !== null && nb !== null) {
+      if (na !== nb) return na < nb ? -1 : 1;
+    } else if (xa !== xb) {
+      return xa < xb ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
 export function detectDaemonVersionDrift(daemonProbe) {
   if (!daemonProbe || daemonProbe.status !== "running") return null;
   const cliVersion = normalizeSemverTag(daemonProbe.cliVersion);
@@ -387,12 +423,18 @@ export function detectDaemonVersionDrift(daemonProbe) {
   if (!cliVersion || !appServerVersion || cliVersion === appServerVersion) {
     return null;
   }
+  const cmp = compareSemver(appServerVersion, cliVersion);
+  // Only warn when the running daemon is strictly older than the installed CLI.
+  // A managed daemon newer than the bundled CLI (e.g., 0.177.3 > 0.177.1) is healthy.
+  if (cmp === null || cmp >= 0) {
+    return null;
+  }
   return {
     drifted: true,
     cliVersion,
     appServerVersion,
     recommendedCommand: "codex app-server daemon update",
-    message: `Running codex app-server daemon (${appServerVersion}) differs from installed Codex CLI (${cliVersion}). Stale daemons can hide newly released models via client-versioned models_cache.json; run \`codex app-server daemon update\` once active turns finish.`,
+    message: `Running codex app-server daemon (${appServerVersion}) is behind installed Codex CLI (${cliVersion}). Stale daemons can hide newly released models via client-versioned models_cache.json; run \`codex app-server daemon update\` once active turns finish.`,
   };
 }
 
@@ -1166,9 +1208,12 @@ export class SupervisorService {
           : null;
 
     const effectiveModel = args.model || monitor.model || null;
-    const effectiveEffort = args.effort || monitor.effort || null;
+    // Per-turn effort override does NOT permanently overwrite monitor.effort so a single
+    // high/max debugging turn automatically reverts to the session baseline on the next turn.
+    const requestedTurnEffort = args.effort ? String(args.effort).trim() : null;
+    const effectiveEffort = requestedTurnEffort || monitor.effort || null;
     if (args.model) monitor.model = String(args.model).trim();
-    if (args.effort) monitor.effort = String(args.effort).trim();
+    monitor.lastTurnEffort = effectiveEffort;
 
     const turnParams = {
       threadId,
@@ -1227,6 +1272,7 @@ export class SupervisorService {
       turnId,
       status: resp?.turn?.status || "inProgress",
       mode: monitor.mode,
+      effort: effectiveEffort,
       serviceTier: turnParams.serviceTierForTurn || turnParams.serviceTier || null,
       heartbeatSec: monitor.heartbeatSec,
       stallSec: monitor.stallSec,

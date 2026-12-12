@@ -4,6 +4,7 @@ import { describe, it } from "node:test";
 import { buildCandidateLessonsFromSignals } from "../server/harness.mjs";
 import {
   SupervisorService,
+  compareSemver,
   detectDaemonVersionDrift,
   normalizeServiceTier,
 } from "../server/supervisor-service.mjs";
@@ -138,7 +139,18 @@ describe("Quota & session hygiene helpers", () => {
     assert.equal(drifted?.drifted, true);
     assert.equal(drifted?.recommendedCommand, "codex app-server daemon update");
 
-    // Leading 'v' prefix must not false-positive
+    // Leading 'v' prefix and newer daemon (e.g. 0.177.3 > 0.177.1) must NOT warn
+    assert.equal(compareSemver("0.173.0-alpha.4.1", "0.177.1"), -1);
+    assert.equal(compareSemver("0.177.3", "0.177.1"), 1);
+    assert.equal(compareSemver("v0.177.1", "0.177.1"), 0);
+    assert.equal(
+      detectDaemonVersionDrift({
+        status: "running",
+        cliVersion: "0.177.1",
+        appServerVersion: "0.177.3",
+      }),
+      null,
+    );
     assert.equal(
       detectDaemonVersionDrift({
         status: "running",
@@ -177,10 +189,11 @@ describe("SupervisorService quota hygiene & lifecycle archival", () => {
 
     const svc = new SupervisorService({ client, runtimeStatePath: null });
 
-    // Autonomous defaults to standard 1x ("default")
+    // Autonomous defaults to standard 1x ("default") and preserves baseline effort across per-turn spikes
     const autoSess = await svc.startSession({
       cwd: "/repo",
       mode: "autonomous",
+      effort: "medium",
       useHarness: false,
     });
     assert.equal(autoSess.serviceTier, "default");
@@ -189,25 +202,30 @@ describe("SupervisorService quota hygiene & lifecycle archival", () => {
       "default",
     );
 
-    // Normal dispatch inherits thread serviceTier
+    // Normal dispatch inherits thread serviceTier and baseline effort
     await svc.dispatch({ threadId: autoSess.threadId, prompt: "Step 1", snapshot: false });
     const t1 = client.requests.filter((r) => r.method === "turn/start")[0];
     assert.equal(t1.params.serviceTier, "default");
     assert.equal(t1.params.serviceTierForTurn, undefined);
+    assert.equal(t1.params.effort, "medium");
 
-    // Per-turn override uses serviceTierForTurn without mutating session default
+    // Per-turn override uses serviceTierForTurn + temporary effort='max' without mutating session baseline
     await svc.dispatch({
       threadId: autoSess.threadId,
-      prompt: "Urgent step",
+      prompt: "Urgent hard bug",
+      effort: "max",
       serviceTier: "priority",
       snapshot: false,
     });
     const t2 = client.requests.filter((r) => r.method === "turn/start")[1];
     assert.equal(t2.params.serviceTierForTurn, "priority");
     assert.equal(t2.params.serviceTier, undefined);
+    assert.equal(t2.params.effort, "max");
     assert.equal(svc.monitors.get(autoSess.threadId).serviceTier, "default");
+    assert.equal(svc.monitors.get(autoSess.threadId).effort, "medium");
 
-    // Explicit `serviceTier: null` on dispatch opts out for this turn (neither field sent)
+    // Next turn without effort reverts to baseline 'medium' (explicitly sent so daemon doesn't stay stuck on 'max')
+    // Explicit `serviceTier: null` on dispatch opts out for this turn (neither tier field sent)
     await svc.dispatch({
       threadId: autoSess.threadId,
       prompt: "Inherit daemon default for this turn",
@@ -217,6 +235,7 @@ describe("SupervisorService quota hygiene & lifecycle archival", () => {
     const t3 = client.requests.filter((r) => r.method === "turn/start")[2];
     assert.equal(t3.params.serviceTierForTurn, undefined);
     assert.equal(t3.params.serviceTier, undefined);
+    assert.equal(t3.params.effort, "medium");
     assert.equal(svc.monitors.get(autoSess.threadId).serviceTier, "default");
 
     // Balanced starts with null; re-attaching it in autonomous upgrades serviceTier to 'default'
