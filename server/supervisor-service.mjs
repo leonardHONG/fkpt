@@ -14,10 +14,14 @@ import {
   isLessonStale,
 } from "./harness.mjs";
 import {
+  DEFAULT_AUTO_COMPACT_MAX_TOKENS,
+  DEFAULT_AUTO_COMPACT_PERCENT,
   DEFAULT_AUTO_INTERRUPT_ANOMALIES,
+  DEFAULT_ROTATE_AFTER_COMPACTIONS,
   ThreadMonitor,
   computeDiffHash,
   normalizeCommandSignature,
+  parseThresholdSetting,
   parseUnifiedDiffStats,
   isPlanReadOnlyCommand,
 } from "./watchdog.mjs";
@@ -356,10 +360,64 @@ export function isWriterLockError(err) {
   return /already has an active writer/i.test(msg);
 }
 
+const VALID_SERVICE_TIERS = new Set(["default", "flex", "priority"]);
+
+export function normalizeServiceTier(value) {
+  if (value === undefined || value === null) return null;
+  const clean = String(value).trim().toLowerCase();
+  if (!clean) return null;
+  if (!VALID_SERVICE_TIERS.has(clean)) {
+    throw new Error(
+      `Invalid serviceTier "${value}". Expected one of: ${[...VALID_SERVICE_TIERS].join(", ")}.`,
+    );
+  }
+  return clean;
+}
+
+function normalizeSemverTag(v) {
+  if (!v) return null;
+  const clean = String(v).trim().replace(/^v(?=\d)/i, "");
+  return clean || null;
+}
+
+export function detectDaemonVersionDrift(daemonProbe) {
+  if (!daemonProbe || daemonProbe.status !== "running") return null;
+  const cliVersion = normalizeSemverTag(daemonProbe.cliVersion);
+  const appServerVersion = normalizeSemverTag(daemonProbe.appServerVersion);
+  if (!cliVersion || !appServerVersion || cliVersion === appServerVersion) {
+    return null;
+  }
+  return {
+    drifted: true,
+    cliVersion,
+    appServerVersion,
+    recommendedCommand: "codex app-server daemon update",
+    message: `Running codex app-server daemon (${appServerVersion}) differs from installed Codex CLI (${cliVersion}). Stale daemons can hide newly released models via client-versioned models_cache.json; run \`codex app-server daemon update\` once active turns finish.`,
+  };
+}
+
 export class SupervisorService {
   constructor(options = {}) {
     this.defaultMode =
       options.defaultMode || process.env.CODEX_SUPERVISOR_MODE || "balanced";
+    this.defaultServiceTier = normalizeServiceTier(
+      options.defaultServiceTier ?? process.env.CODEX_SUPERVISOR_SERVICE_TIER ?? null,
+    );
+    this.defaultAutoCompactPercent = parseThresholdSetting(
+      options.defaultAutoCompactPercent ?? process.env.CODEX_SUPERVISOR_AUTO_COMPACT_PERCENT,
+      DEFAULT_AUTO_COMPACT_PERCENT,
+      { min: 10, max: 95, allowZero: true },
+    );
+    this.defaultAutoCompactMaxTokens = parseThresholdSetting(
+      options.defaultAutoCompactMaxTokens ?? process.env.CODEX_SUPERVISOR_AUTO_COMPACT_MAX_TOKENS,
+      DEFAULT_AUTO_COMPACT_MAX_TOKENS,
+      { min: 1000, max: 2000000, allowZero: true },
+    );
+    this.defaultRotateAfterCompactions = parseThresholdSetting(
+      options.defaultRotateAfterCompactions ?? process.env.CODEX_SUPERVISOR_ROTATE_AFTER_COMPACTIONS,
+      DEFAULT_ROTATE_AFTER_COMPACTIONS,
+      { min: 1, max: 100, allowZero: true },
+    );
     this.defaultHeartbeatSec =
       Number(
         options.defaultHeartbeatSec ??
@@ -503,16 +561,42 @@ export class SupervisorService {
           verdict: parsed?.verdict || status,
           blockingBugCount: parsed?.blockingBugs?.length || 0,
         });
+        if (
+          monitor.autoArchiveOnComplete &&
+          !monitor._autoArchived &&
+          (status === "completed" || status === "failed" || status === "interrupted")
+        ) {
+          monitor._autoArchived = true;
+          this.closeSession({
+            threadId,
+            interruptIfRunning: false,
+            archive: true,
+            removeWorktree: false,
+          })
+            .then(() => {
+              sourceMonitor.recordEvent("blind_review_archived", {
+                reviewerThreadId: threadId,
+              });
+            })
+            .catch((err) => {
+              monitor._autoArchived = false;
+              sourceMonitor.recordEvent("blind_review_archive_failed", {
+                reviewerThreadId: threadId,
+                error: err?.message || String(err),
+              });
+            });
+        }
       }
     }
 
-    // 2. Optional autoCompact at turn boundary when context >= 85%
+    // 2. Optional dual-threshold autoCompact at turn boundary (percentage OR token cap)
     if (
       monitor.autoCompact &&
       status === "completed" &&
-      (monitor.tokenUsage?.fillPercent || 0) >= 85
+      !monitor.compactionInFlight &&
+      monitor.shouldCompactContext().triggered
     ) {
-      this.compactSession({ threadId, reanchor: true }).catch(err => {
+      this.compactSession({ threadId, reanchor: true }).catch((err) => {
         monitor.recordEvent("auto_compact_failed", { error: err.message });
       });
     }
@@ -657,12 +741,18 @@ export class SupervisorService {
       }
     }
 
+    const daemonVersionDrift = detectDaemonVersionDrift(daemonProbe);
     const result = {
       connection,
       connectError,
       localDaemonProbe: daemonProbe,
+      daemonVersionDrift,
       defaults: {
         mode: this.defaultMode,
+        serviceTier: this.defaultServiceTier,
+        autoCompactPercent: this.defaultAutoCompactPercent,
+        autoCompactMaxTokens: this.defaultAutoCompactMaxTokens,
+        rotateAfterCompactions: this.defaultRotateAfterCompactions,
         heartbeatSec: this.defaultHeartbeatSec,
         stallSec: this.defaultStallSec,
         transport: this.client.transportMode,
@@ -708,6 +798,27 @@ export class SupervisorService {
     const structuredDelivery = args.structuredDelivery ?? existingMonitor?.structuredDelivery ?? false;
     const useHarness = args.useHarness ?? true;
     const autoCompact = args.autoCompact ?? existingMonitor?.autoCompact ?? false;
+    const autoCompactPercent = parseThresholdSetting(
+      args.autoCompactPercent ?? existingMonitor?.autoCompactPercent,
+      this.defaultAutoCompactPercent,
+      { min: 10, max: 95, allowZero: true },
+    );
+    const autoCompactMaxTokens = parseThresholdSetting(
+      args.autoCompactMaxTokens ?? existingMonitor?.autoCompactMaxTokens,
+      this.defaultAutoCompactMaxTokens,
+      { min: 1000, max: 2000000, allowZero: true },
+    );
+    const rotateAfterCompactions = parseThresholdSetting(
+      args.rotateAfterCompactions ?? existingMonitor?.rotateAfterCompactions,
+      this.defaultRotateAfterCompactions,
+      { min: 1, max: 100, allowZero: true },
+    );
+    const serviceTier =
+      args.serviceTier !== undefined
+        ? normalizeServiceTier(args.serviceTier)
+        : existingMonitor?.serviceTier
+          ? existingMonitor.serviceTier
+          : this.defaultServiceTier || (mode === "autonomous" ? "default" : null);
     let cwd = path.resolve(args.cwd ?? existingMonitor?.cwd ?? process.cwd());
     let worktreeInfo = args._inheritWorktreeInfo || null;
 
@@ -770,6 +881,9 @@ export class SupervisorService {
         approvalPolicy,
         developerInstructions,
       };
+      if (serviceTier) {
+        resumeParams.serviceTier = serviceTier;
+      }
       try {
         threadResp = await this.client.request("thread/resume", resumeParams);
         this.writerLockedThreads.delete(args.threadId);
@@ -793,6 +907,9 @@ export class SupervisorService {
         projectId: args.projectId || null,
         serviceName: "antigravity-codex-supervisor",
       };
+      if (serviceTier) {
+        startParams.serviceTier = serviceTier;
+      }
       threadResp = await this.client.request("thread/start", startParams);
     }
 
@@ -829,6 +946,7 @@ export class SupervisorService {
       monitor.cwd = resolvedCwd || monitor.cwd;
       monitor.model = resolvedModel || monitor.model;
       monitor.effort = resolvedEffort || monitor.effort;
+      monitor.serviceTier = serviceTier;
       monitor.sandbox = sandbox;
       monitor.mode = mode;
       monitor.heartbeatSec = heartbeatSec;
@@ -848,6 +966,23 @@ export class SupervisorService {
       monitor.maxVerifyRetries = maxVerifyRetries;
       monitor.structuredDelivery = structuredDelivery;
       monitor.autoCompact = autoCompact;
+      monitor.autoCompactPercent = autoCompactPercent;
+      monitor.autoCompactMaxTokens = autoCompactMaxTokens;
+      monitor.rotateAfterCompactions = rotateAfterCompactions;
+      if (args.shortPollThresholdMs !== undefined) {
+        monitor.shortPollThresholdMs = parseThresholdSetting(
+          args.shortPollThresholdMs,
+          monitor.shortPollThresholdMs,
+          { min: 1000, max: 600000, allowZero: true },
+        );
+      }
+      if (args.maxShortPollsInWindow !== undefined) {
+        monitor.maxShortPollsInWindow = parseThresholdSetting(
+          args.maxShortPollsInWindow,
+          monitor.maxShortPollsInWindow,
+          { min: 2, max: 100, allowZero: false },
+        );
+      }
     } else {
       monitor = this._createThreadMonitor({
         threadId,
@@ -855,6 +990,7 @@ export class SupervisorService {
         cwd: resolvedCwd,
         model: resolvedModel,
         effort: resolvedEffort,
+        serviceTier,
         sandbox,
         mode,
         heartbeatSec,
@@ -872,6 +1008,13 @@ export class SupervisorService {
         maxVerifyRetries,
         structuredDelivery,
         autoCompact,
+        autoCompactPercent,
+        autoCompactMaxTokens,
+        rotateAfterCompactions,
+        shortPollThresholdMs: args.shortPollThresholdMs,
+        shortPollWindowMs: args.shortPollWindowMs,
+        maxShortPollsInWindow: args.maxShortPollsInWindow,
+        autoArchiveOnComplete: Boolean(args.autoArchiveOnComplete),
         worktreeInfo,
         reviewSourceThreadId: args.reviewSourceThreadId || null,
       });
@@ -924,6 +1067,7 @@ export class SupervisorService {
       name: monitor.name,
       cwd: resolvedCwd,
       model: resolvedModel,
+      serviceTier,
       sandbox,
       approvalPolicy,
       mode,
@@ -938,6 +1082,9 @@ export class SupervisorService {
       verifyCommands,
       structuredDelivery,
       autoCompact,
+      autoCompactPercent,
+      autoCompactMaxTokens,
+      rotateAfterCompactions,
       worktree: worktreeInfo,
       harnessApplied: {
         enabled: useHarness,
@@ -1030,6 +1177,15 @@ export class SupervisorService {
       model: effectiveModel,
       effort: effectiveEffort,
     };
+    // Explicit `serviceTier: null` / `""` on dispatch opts out for this turn (inherits daemon default)
+    if (args.serviceTier !== undefined) {
+      const requestedTurnTier = normalizeServiceTier(args.serviceTier);
+      if (requestedTurnTier) {
+        turnParams.serviceTierForTurn = requestedTurnTier;
+      }
+    } else if (monitor.serviceTier) {
+      turnParams.serviceTier = monitor.serviceTier;
+    }
     if (effectiveOutputSchema) {
       turnParams.outputSchema = effectiveOutputSchema;
     }
@@ -1071,6 +1227,7 @@ export class SupervisorService {
       turnId,
       status: resp?.turn?.status || "inProgress",
       mode: monitor.mode,
+      serviceTier: turnParams.serviceTierForTurn || turnParams.serviceTier || null,
       heartbeatSec: monitor.heartbeatSec,
       stallSec: monitor.stallSec,
       verifyCommands: [...monitor.verifyCommands],
@@ -1752,7 +1909,7 @@ export class SupervisorService {
     const oldMonitor = this._getMonitorOrThrow(threadId);
 
     const restoreFiles = args.restoreFiles ?? true;
-    const archiveOld = Boolean(args.archiveOld);
+    const archiveOld = args.archiveOld ?? true;
 
     if (oldMonitor.turnStatus === "inProgress") {
       if (!oldMonitor.activeTurnId) throw new Error("Active turn has not confirmed completion");
@@ -1834,12 +1991,19 @@ export class SupervisorService {
       structuredDelivery:
         args.structuredDelivery ?? oldMonitor.structuredDelivery,
       autoCompact: oldMonitor.autoCompact,
+      autoCompactPercent: oldMonitor.autoCompactPercent,
+      autoCompactMaxTokens: oldMonitor.autoCompactMaxTokens,
+      rotateAfterCompactions: oldMonitor.rotateAfterCompactions,
+      serviceTier: args.serviceTier !== undefined ? args.serviceTier : oldMonitor.serviceTier,
+      shortPollThresholdMs: oldMonitor.shortPollThresholdMs,
+      shortPollWindowMs: oldMonitor.shortPollWindowMs,
+      maxShortPollsInWindow: oldMonitor.maxShortPollsInWindow,
       baseName: oldMonitor.name || threadId.slice(0, 8),
       fallbackPrompt: oldMonitor.lastUserPrompt || "",
     };
 
     // 3. Close polluted thread (never delete its worktree so the fresh worker inherits it cleanly!)
-    await this.closeSession({
+    const closedOld = await this.closeSession({
       threadId,
       interruptIfRunning: false,
       archive: archiveOld,
@@ -1878,6 +2042,13 @@ export class SupervisorService {
       maxVerifyRetries: inherited.maxVerifyRetries,
       structuredDelivery: inherited.structuredDelivery,
       autoCompact: inherited.autoCompact,
+      autoCompactPercent: inherited.autoCompactPercent,
+      autoCompactMaxTokens: inherited.autoCompactMaxTokens,
+      rotateAfterCompactions: inherited.rotateAfterCompactions,
+      serviceTier: inherited.serviceTier,
+      shortPollThresholdMs: inherited.shortPollThresholdMs,
+      shortPollWindowMs: inherited.shortPollWindowMs,
+      maxShortPollsInWindow: inherited.maxShortPollsInWindow,
       initialPrompt: taskPrompt,
       extraInstructions: [pitfallBlock, args.extraInstructions || ""]
         .filter(Boolean)
@@ -1913,6 +2084,7 @@ export class SupervisorService {
 
     return {
       oldThreadId: threadId,
+      archivedOld: Boolean(closedOld?.archived),
       newThreadId,
       threadId: newThreadId,
       name: newName,
@@ -1937,59 +2109,81 @@ export class SupervisorService {
     await this.client.ensureConnected();
 
     const monitor = this.monitors.get(threadId) || null;
-    const compactResp = await this.client.request("thread/compact/start", {
-      threadId,
-    });
-
-    let reanchorError = null;
-    let reanchored = false;
-    if (reanchor && monitor) {
-      const anchorLines = [
-        "[Supervisor Context Re-Anchor after Compaction]",
-      ];
-      if (monitor.allowedPaths?.length > 0) {
-        anchorLines.push(`Allowed edit scope: ${monitor.allowedPaths.join(", ")}`);
-      }
-      if (monitor.plan?.explanation || monitor.plan?.steps?.length) {
-        anchorLines.push(
-          `Active plan: ${monitor.plan.explanation || ""} ${monitor.plan.steps.map((s) => `[${s.status}] ${s.step}`).join("; ")}`.trim(),
-        );
-      }
-      const compiled = this.harness.compileForSession(
-        monitor.worktreeInfo?.repoRoot || monitor.cwd,
-        { maxRules: 8, maxChars: 1200, allowedPaths: monitor.allowedPaths },
-      );
-      if (compiled.promptBlock) {
-        anchorLines.push(compiled.promptBlock);
-      }
-      if (anchorLines.length > 1) {
-        try {
-          await this.client.request("thread/inject_items", {
-            threadId,
-            items: [
-              {
-                type: "message",
-                role: "developer",
-                content: [{ type: "input_text", text: anchorLines.join("\n") }],
-              },
-            ],
-          });
-          reanchored = true;
-        } catch (err) {
-          reanchorError = err.message;
-        }
-      }
-      monitor.contextPressureAlerted = false;
-      monitor.recordEvent("context_compact_requested", { reanchored });
+    if (monitor?.compactionInFlight) {
+      return {
+        threadId,
+        compacted: false,
+        alreadyInProgress: true,
+        reanchored: false,
+        reanchorError: null,
+        result: null,
+      };
     }
 
-    return {
-      threadId,
-      compacted: true,
-      reanchored,
-      reanchorError,
-      result: compactResp,
-    };
+    if (monitor) monitor.compactionInFlight = true;
+    try {
+      const compactResp = await this.client.request("thread/compact/start", {
+        threadId,
+      });
+
+      let reanchorError = null;
+      let reanchored = false;
+      if (reanchor && monitor) {
+        const anchorLines = [
+          "[Supervisor Context Re-Anchor after Compaction]",
+        ];
+        if (monitor.allowedPaths?.length > 0) {
+          anchorLines.push(`Allowed edit scope: ${monitor.allowedPaths.join(", ")}`);
+        }
+        if (monitor.plan?.explanation || monitor.plan?.steps?.length) {
+          anchorLines.push(
+            `Active plan: ${monitor.plan.explanation || ""} ${monitor.plan.steps.map((s) => `[${s.status}] ${s.step}`).join("; ")}`.trim(),
+          );
+        }
+        const compiled = this.harness.compileForSession(
+          monitor.worktreeInfo?.repoRoot || monitor.cwd,
+          { maxRules: 8, maxChars: 1200, allowedPaths: monitor.allowedPaths },
+        );
+        if (compiled.promptBlock) {
+          anchorLines.push(compiled.promptBlock);
+        }
+        if (anchorLines.length > 1) {
+          try {
+            await this.client.request("thread/inject_items", {
+              threadId,
+              items: [
+                {
+                  type: "message",
+                  role: "developer",
+                  content: [{ type: "input_text", text: anchorLines.join("\n") }],
+                },
+              ],
+            });
+            reanchored = true;
+          } catch (err) {
+            reanchorError = err.message;
+          }
+        }
+        monitor.contextPressureAlerted = false;
+        if (monitor.tokenUsage) {
+          monitor.tokenUsage = {
+            ...monitor.tokenUsage,
+            staleAfterCompaction: true,
+          };
+        }
+        monitor.recordEvent("context_compact_requested", { reanchored });
+      }
+
+      return {
+        threadId,
+        compacted: true,
+        reanchored,
+        reanchorError,
+        result: compactResp,
+      };
+    } finally {
+      if (monitor) monitor.compactionInFlight = false;
+    }
   }
 
   /**
@@ -2014,6 +2208,11 @@ export class SupervisorService {
 
     const targetType = args.target || "uncommittedChanges";
     const engine = args.engine || (args.structured === false ? "native_review" : "structured");
+    const waitForResult = args.waitForResult ?? false;
+    const requestedAutoArchive = args.autoArchive ?? true;
+    const effectiveAutoArchive = Boolean(
+      requestedAutoArchive && (waitForResult || sourceMonitor),
+    );
     const allowedPaths = Array.isArray(args.allowedPaths)
       ? args.allowedPaths
       : sourceMonitor?.allowedPaths || [];
@@ -2023,11 +2222,13 @@ export class SupervisorService {
       cwd,
       name: reviewerName,
       model: args.model || undefined,
+      serviceTier: args.serviceTier !== undefined ? args.serviceTier : "default",
       sandbox: "read-only",
       mode: "autonomous",
       approvalPolicy: "never",
       enableAskSupervisor: false,
       useHarness: false,
+      autoArchiveOnComplete: Boolean(effectiveAutoArchive && !waitForResult && sourceMonitor),
       reviewSourceThreadId: sourceThreadId,
       extraInstructions:
         "You are an independent, skeptical senior code reviewer in a read-only sandbox. Do NOT trust implementation assumptions. Inspect the actual diff and code carefully, report only concrete blocking bugs, missing edge cases, and scope violations.",
@@ -2109,25 +2310,70 @@ export class SupervisorService {
       });
     }
 
-    const waitForResult = args.waitForResult ?? false;
     let report = null;
+    let archived = false;
+    let watchTimedOut = false;
     if (waitForResult && reviewerMonitor) {
       const waitSeconds = Math.max(5, Math.min(300, Number(args.waitSeconds) || 120));
-      await reviewerMonitor.watch({
-        waitSeconds,
-        wakeOn: ["turn_completed", "turn_failed", "turn_interrupted", "error"],
-      });
-      report = reviewerMonitor.lastReviewReport || {
-        reviewerThreadId,
-        sourceThreadId,
-        status: reviewerMonitor.turnStatus,
-        structured: tryParseStructuredReview(
-          reviewerMonitor.agentMessages[reviewerMonitor.agentMessages.length - 1]?.text || "",
-        ),
-        rawText:
-          reviewerMonitor.agentMessages[reviewerMonitor.agentMessages.length - 1]?.text || "",
-      };
+      try {
+        await reviewerMonitor.watch({
+          waitSeconds,
+          wakeOn: ["turn_completed", "turn_failed", "turn_interrupted", "error"],
+        });
+      } catch (err) {
+        // Ensure a thrown watch never leaks an unsupervised dangling reviewer thread
+        if (effectiveAutoArchive && sourceMonitor) {
+          reviewerMonitor.autoArchiveOnComplete = true;
+        }
+        throw err;
+      }
+
+      if (reviewerMonitor.turnStatus === "inProgress") {
+        watchTimedOut = true;
+        // Arm deferred auto-archive so the reviewer thread cleans up when it eventually completes
+        if (effectiveAutoArchive && sourceMonitor) {
+          reviewerMonitor.autoArchiveOnComplete = true;
+        }
+      } else {
+        report = reviewerMonitor.lastReviewReport || {
+          reviewerThreadId,
+          sourceThreadId,
+          status: reviewerMonitor.turnStatus,
+          structured: tryParseStructuredReview(
+            reviewerMonitor.agentMessages[reviewerMonitor.agentMessages.length - 1]?.text || "",
+          ),
+          rawText:
+            reviewerMonitor.agentMessages[reviewerMonitor.agentMessages.length - 1]?.text || "",
+        };
+        if (effectiveAutoArchive && !reviewerMonitor._autoArchived) {
+          reviewerMonitor._autoArchived = true;
+          try {
+            const closeRes = await this.closeSession({
+              threadId: reviewerThreadId,
+              interruptIfRunning: false,
+              archive: true,
+              removeWorktree: false,
+            });
+            archived = Boolean(closeRes?.archived);
+          } catch (err) {
+            reviewerMonitor._autoArchived = false;
+            sourceMonitor?.recordEvent("blind_review_archive_failed", {
+              reviewerThreadId,
+              error: err?.message || String(err),
+            });
+          }
+        }
+      }
     }
+
+    const finalStatus = reviewerMonitor?.turnStatus || "inProgress";
+    const nextStep = waitForResult
+      ? watchTimedOut
+        ? `Blind review is still inProgress after waitSeconds on ${reviewerThreadId}. Call codex_watch(threadId="${reviewerThreadId}") to continue waiting${effectiveAutoArchive && sourceMonitor ? ` (will auto-archive after attaching report to ${sourceThreadId})` : ` and close with codex_session_close(threadId="${reviewerThreadId}", archive=true) once done`}.`
+        : "Review finished. Inspect `report` and send blocking findings back to the original thread if needed."
+      : effectiveAutoArchive && sourceMonitor
+        ? `Blind review running in read-only thread ${reviewerThreadId} (will auto-archive after attaching report to ${sourceThreadId}).`
+        : `Blind review running in read-only thread ${reviewerThreadId}. Call codex_watch(threadId="${reviewerThreadId}") and close with codex_session_close(threadId="${reviewerThreadId}", archive=true) once done.`;
 
     return {
       sourceThreadId,
@@ -2136,11 +2382,11 @@ export class SupervisorService {
       engine,
       target: targetType,
       cwd,
-      status: reviewerMonitor?.turnStatus || "inProgress",
+      status: finalStatus,
+      autoArchive: effectiveAutoArchive,
+      archived,
       report,
-      nextStep: waitForResult
-        ? "Review finished. Inspect `report` and send blocking findings back to the original thread if needed."
-        : `Blind review running in read-only thread ${reviewerThreadId}. Call codex_watch(threadId="${reviewerThreadId}") or watch live in Codex Live.`,
+      nextStep,
     };
   }
 
@@ -2628,6 +2874,12 @@ export class SupervisorService {
       cwd: resolvedCwd,
       model: resolvedModel,
       effort: resolvedEffort,
+      serviceTier:
+        args.serviceTier !== undefined
+          ? normalizeServiceTier(args.serviceTier)
+          : existingMonitor?.serviceTier ??
+            this.defaultServiceTier ??
+            (mode === "autonomous" ? "default" : null),
       sandbox,
       mode,
       heartbeatSec,
@@ -2648,6 +2900,21 @@ export class SupervisorService {
         args.structuredDelivery ?? existingMonitor?.structuredDelivery,
       ),
       autoCompact: Boolean(args.autoCompact ?? existingMonitor?.autoCompact),
+      autoCompactPercent: parseThresholdSetting(
+        args.autoCompactPercent ?? existingMonitor?.autoCompactPercent,
+        this.defaultAutoCompactPercent,
+        { min: 10, max: 95, allowZero: true },
+      ),
+      autoCompactMaxTokens: parseThresholdSetting(
+        args.autoCompactMaxTokens ?? existingMonitor?.autoCompactMaxTokens,
+        this.defaultAutoCompactMaxTokens,
+        { min: 1000, max: 2000000, allowZero: true },
+      ),
+      rotateAfterCompactions: parseThresholdSetting(
+        args.rotateAfterCompactions ?? existingMonitor?.rotateAfterCompactions,
+        this.defaultRotateAfterCompactions,
+        { min: 1, max: 100, allowZero: true },
+      ),
     });
     monitor.approvalPolicy = approvalPolicy;
     monitor.originator = forkedThread.originator || "codex-supervisor";
@@ -3164,6 +3431,7 @@ export class SupervisorService {
       diffRepoRoot: m.turnWorkspaces.get(m.diffTurnId)?.repoRoot,
       model: m.model,
       effort: m.effort || null,
+      serviceTier: m.serviceTier || null,
       sandbox: m.sandbox,
       mode: m.mode,
       turnId: m.activeTurnId || m.lastCompletedTurnId,
@@ -3175,7 +3443,12 @@ export class SupervisorService {
       allowedPaths: m.allowedPaths,
       autoInterruptOn: [...m.autoInterruptOn],
       autoCompact: m.autoCompact,
+      autoCompactPercent: m.autoCompactPercent,
+      autoCompactMaxTokens: m.autoCompactMaxTokens,
       compactionCount: m.compactionCount,
+      suggestRotate:
+        m.rotateAfterCompactions > 0 &&
+        m.compactionCount >= m.rotateAfterCompactions,
       requirePlanApproval: m.requirePlanApproval,
       verifyCommands: [...m.verifyCommands],
       completionGate: m.getCompletionGateStatus(),

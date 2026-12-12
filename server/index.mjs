@@ -98,6 +98,12 @@ export const TOOL_DEFINITIONS = [
           type: "string",
           description: "Optional model override for Codex (omit to use local Codex default).",
         },
+        serviceTier: {
+          type: "string",
+          enum: ["default", "flex", "priority"],
+          description:
+            "Optional Codex service tier override (`default` = standard 1x quota, `flex`, or `priority` = Fast Mode). Autonomous sessions default to `default` (standard 1x) unless explicitly overridden, preventing background runs from inheriting Fast Mode from `~/.codex/config.toml`.",
+        },
         sandbox: {
           type: "string",
           enum: ["read-only", "workspace-write", "danger-full-access"],
@@ -161,6 +167,7 @@ export const TOOL_DEFINITIONS = [
               "scope_violation",
               "loop_detected",
               "redundant_check_spam",
+              "short_poll_spam",
               "stall_detected",
               "large_diff",
             ],
@@ -190,8 +197,38 @@ export const TOOL_DEFINITIONS = [
         autoCompact: {
           type: "boolean",
           description:
-            "If true, automatically run `thread/compact/start` at turn boundaries when context usage reaches >= 85% (default: false; manual compact always available).",
+            "If true, automatically run `thread/compact/start` at turn boundaries when context usage hits either `autoCompactPercent` (default 70%) or `autoCompactMaxTokens` (default 180000).",
           default: false,
+        },
+        autoCompactPercent: {
+          type: "integer",
+          description:
+            "Context window fill percentage threshold (10-95, default: 70; set 0 to disable percentage trigger) for context_pressure alerts and autoCompact.",
+          default: 70,
+        },
+        autoCompactMaxTokens: {
+          type: "integer",
+          description:
+            "Absolute token cap (default: 180000; set 0 to disable) for context_pressure alerts and autoCompact, preventing 500K-window models from cruising at 350K-450K per call.",
+          default: 180000,
+        },
+        rotateAfterCompactions: {
+          type: "integer",
+          description:
+            "Emit a non-interrupting `rotate_recommended` advisory once a thread has compacted this many times (default: 3; set 0 to disable).",
+          default: 3,
+        },
+        shortPollThresholdMs: {
+          type: "integer",
+          description:
+            "Duration threshold in ms below which repeated sleep/wait polls trigger `short_poll_spam` anomaly (default: 60000; set 0 to disable).",
+          default: 60000,
+        },
+        maxShortPollsInWindow: {
+          type: "integer",
+          description:
+            "Number of short sleep/wait polls within the rolling 5-minute window before alerting `short_poll_spam` (default: 6).",
+          default: 6,
         },
         requirePlanApproval: {
           type: "boolean",
@@ -304,6 +341,12 @@ export const TOOL_DEFINITIONS = [
         effort: {
           type: "string",
           description: "Optional reasoning effort for this turn (e.g., low, medium, high, xhigh, max).",
+        },
+        serviceTier: {
+          type: ["string", "null"],
+          enum: ["default", "flex", "priority", null],
+          description:
+            "Optional single-turn service tier override sent via `serviceTierForTurn` (`default` = standard 1x speed, `flex`, or `priority`; pass `null` to opt out for this turn and inherit daemon default).",
         },
         allowedPaths: {
           type: "array",
@@ -526,8 +569,8 @@ export const TOOL_DEFINITIONS = [
         },
         archiveOld: {
           type: "boolean",
-          description: "Archive the polluted thread on the daemon after closing (default: false).",
-          default: false,
+          description: "Archive the polluted thread on the daemon after closing (default: true).",
+          default: true,
         },
         requirePlanApproval: { type: "boolean" },
         verifyCommands: { type: "array", items: { type: "string" } },
@@ -602,6 +645,21 @@ export const TOOL_DEFINITIONS = [
         waitSeconds: {
           type: "integer",
           default: 120,
+        },
+        model: {
+          type: "string",
+          description: "Optional model override for the blind reviewer thread.",
+        },
+        serviceTier: {
+          type: "string",
+          enum: ["default", "flex", "priority"],
+          description: "Optional service tier override for the blind reviewer (default: `default` standard 1x).",
+        },
+        autoArchive: {
+          type: "boolean",
+          description:
+            "Automatically detach and archive the ephemeral blind-review thread once its report is captured/attached to the source thread (default: true).",
+          default: true,
         },
       },
     },
