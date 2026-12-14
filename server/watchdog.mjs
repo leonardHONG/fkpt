@@ -458,6 +458,114 @@ export const DEFAULT_AUTO_INTERRUPT_ANOMALIES = [
   "stall_detected",
 ];
 
+export const DEFAULT_AUTO_COMPACT_PERCENT = 70;
+export const DEFAULT_AUTO_COMPACT_MAX_TOKENS = 180000;
+export const DEFAULT_ROTATE_AFTER_COMPACTIONS = 3;
+export const DEFAULT_SHORT_POLL_THRESHOLD_MS = 60000;
+export const DEFAULT_SHORT_POLL_WINDOW_MS = 300000;
+export const DEFAULT_MAX_SHORT_POLLS_IN_WINDOW = 6;
+
+export function parseThresholdSetting(
+  value,
+  fallback,
+  { min = 0, max = Number.MAX_SAFE_INTEGER, allowZero = false } = {},
+) {
+  if (value === undefined || value === null || value === "") return fallback;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  if (allowZero && n <= 0) return 0;
+  return Math.max(min, Math.min(max, n));
+}
+
+/**
+ * Evaluate whether current token usage crosses either the percentage threshold
+ * or the absolute token cap (preventing 500K-window models from cruising at
+ * 350K-450K context before compacting).
+ */
+export function evaluateContextPressure(
+  tokenUsage,
+  {
+    autoCompactPercent = DEFAULT_AUTO_COMPACT_PERCENT,
+    autoCompactMaxTokens = DEFAULT_AUTO_COMPACT_MAX_TOKENS,
+  } = {},
+) {
+  if (!tokenUsage || tokenUsage.staleAfterCompaction) {
+    return {
+      triggered: false,
+      reason: null,
+      fillPercent: tokenUsage?.fillPercent ?? null,
+      lastTotalTokens: tokenUsage?.lastTotalTokens ?? null,
+      modelContextWindow: tokenUsage?.modelContextWindow ?? null,
+      percentThreshold: autoCompactPercent,
+      maxTokensThreshold: autoCompactMaxTokens,
+    };
+  }
+  const fillPercent = tokenUsage?.fillPercent ?? null;
+  const lastTotalTokens = tokenUsage?.lastTotalTokens ?? null;
+  const modelContextWindow = tokenUsage?.modelContextWindow ?? null;
+  const hitPercent =
+    fillPercent !== null &&
+    autoCompactPercent > 0 &&
+    fillPercent >= autoCompactPercent;
+  const hitTokens =
+    lastTotalTokens !== null &&
+    autoCompactMaxTokens > 0 &&
+    lastTotalTokens >= autoCompactMaxTokens;
+  const reason = hitPercent && hitTokens
+    ? "percent_and_tokens"
+    : hitTokens
+      ? "tokens"
+      : hitPercent
+        ? "percent"
+        : null;
+  return {
+    triggered: Boolean(hitPercent || hitTokens),
+    reason,
+    fillPercent,
+    lastTotalTokens,
+    modelContextWindow,
+    percentThreshold: autoCompactPercent,
+    maxTokensThreshold: autoCompactMaxTokens,
+  };
+}
+
+/**
+ * Detect short shell sleep-polling commands (e.g., `sleep 20 && tail -n 20 ...`)
+ * that burn repeated LLM turns instead of pushing waiting into a single blocking
+ * wrapper script or coarse >=120s waits.
+ */
+export function classifyShortPollCommand(
+  command,
+  durationMs = null,
+  thresholdMs = DEFAULT_SHORT_POLL_THRESHOLD_MS,
+) {
+  if (!thresholdMs || thresholdMs <= 0) return { isShortPoll: false };
+  const unwrapped = stripLeadingEnvAssignments(stripShellWrapper(command));
+  if (!unwrapped) return { isShortPoll: false };
+  // Never flag shell-side blocking wait loops (`while ...; do sleep 60; done`)
+  if (/^(?:while|until|for)\b/.test(unwrapped)) {
+    return { isShortPoll: false };
+  }
+  const m = unwrapped.match(
+    /^sleep\s+(\d+(?:\.\d+)?)\s*([smh]?)(?:\s*(?:$|&&|;|\|\|))/,
+  );
+  if (!m) return { isShortPoll: false };
+  const rawNum = Number(m[1]);
+  if (!Number.isFinite(rawNum) || rawNum <= 0) return { isShortPoll: false };
+  const unit = m[2] || "s";
+  const mult = unit === "h" ? 3600000 : unit === "m" ? 60000 : 1000;
+  const sleepMs = Math.round(rawNum * mult);
+  if (sleepMs >= thresholdMs) return { isShortPoll: false };
+  const effectiveDurationMs =
+    typeof durationMs === "number" && durationMs > 0 ? durationMs : sleepMs;
+  if (effectiveDurationMs >= thresholdMs) return { isShortPoll: false };
+  return {
+    isShortPoll: true,
+    durationMs: sleepMs,
+    sample: normalizeCommandSignature(unwrapped).slice(0, 100),
+  };
+}
+
 /**
  * Stateful monitor and zero-token watchdog for a single Codex thread.
  */
@@ -468,6 +576,7 @@ export class ThreadMonitor {
     this.cwd = config.cwd || process.cwd();
     this.model = config.model || null;
     this.effort = config.effort || null;
+    this.serviceTier = config.serviceTier || null;
     this.sandbox = config.sandbox || "workspace-write";
     this.mode = config.mode || "balanced"; // "balanced" | "strict" | "autonomous"
     this.heartbeatSec = Number(config.heartbeatSec) || 120;
@@ -523,6 +632,40 @@ export class ThreadMonitor {
     this.requirePlanApproval = Boolean(config.requirePlanApproval);
     this.planApprovedForTurnId = null;
     this.autoCompact = Boolean(config.autoCompact);
+    this.autoCompactPercent = parseThresholdSetting(
+      config.autoCompactPercent,
+      DEFAULT_AUTO_COMPACT_PERCENT,
+      { min: 10, max: 95, allowZero: true },
+    );
+    this.autoCompactMaxTokens = parseThresholdSetting(
+      config.autoCompactMaxTokens,
+      DEFAULT_AUTO_COMPACT_MAX_TOKENS,
+      { min: 1000, max: 2000000, allowZero: true },
+    );
+    this.rotateAfterCompactions = parseThresholdSetting(
+      config.rotateAfterCompactions,
+      DEFAULT_ROTATE_AFTER_COMPACTIONS,
+      { min: 1, max: 100, allowZero: true },
+    );
+    this.shortPollThresholdMs = parseThresholdSetting(
+      config.shortPollThresholdMs,
+      DEFAULT_SHORT_POLL_THRESHOLD_MS,
+      { min: 1000, max: 600000, allowZero: true },
+    );
+    this.shortPollWindowMs = parseThresholdSetting(
+      config.shortPollWindowMs,
+      DEFAULT_SHORT_POLL_WINDOW_MS,
+      { min: 10000, max: 3600000, allowZero: false },
+    );
+    this.maxShortPollsInWindow = parseThresholdSetting(
+      config.maxShortPollsInWindow,
+      DEFAULT_MAX_SHORT_POLLS_IN_WINDOW,
+      { min: 2, max: 100, allowZero: false },
+    );
+    this._now = typeof config.nowFn === "function" ? config.nowFn : () => Date.now();
+    this.autoArchiveOnComplete = Boolean(config.autoArchiveOnComplete);
+    this._autoArchived = false;
+    this.compactionInFlight = false;
     this.worktreeInfo = config.worktreeInfo || null;
     this.reviewSourceThreadId = config.reviewSourceThreadId || null;
     this.lastReviewReport = null;
@@ -564,6 +707,7 @@ export class ThreadMonitor {
     this.tokenUsage = null;
     this.contextPressureAlerted = false;
     this.compactionCount = 0;
+    this.rotateRecommendedAlerted = false;
     this.failureSignals = []; // structured records for post-turn harness learning
 
     // Telemetry buffers
@@ -595,6 +739,10 @@ export class ThreadMonitor {
     this.maxIdenticalReadOnlyRepeats =
       Number(config.maxIdenticalReadOnlyRepeats) || 3;
     this.readOnlyHintInterval = Number(config.readOnlyHintInterval) || 8;
+    this.shortPollTimestamps = [];
+    this.shortPollCountInTurn = 0;
+    this.shortPollsSinceAlert = 0;
+    this.shortPollSignalRecordedInTurn = false;
     this.alertedScopeFiles = new Set();
     this.alertedSmells = new Set();
     this.recordedGuardHits = new Set(); // `${turnId}:${lessonId}`
@@ -632,6 +780,10 @@ export class ThreadMonitor {
     this.sameCommandFailStreak = 0;
     this.consecutiveReadOnlyChecks = 0;
     this.readOnlyRepeatCounts.clear();
+    this.shortPollTimestamps = [];
+    this.shortPollCountInTurn = 0;
+    this.shortPollsSinceAlert = 0;
+    this.shortPollSignalRecordedInTurn = false;
     this.fileChangeCounts.clear();
     this.alertedScopeFiles.clear();
     this.alertedSmells.clear();
@@ -1156,13 +1308,9 @@ export class ThreadMonitor {
       }
 
       case "thread/compacted": {
-        this.contextPressureAlerted = false;
-        this.compactionCount += 1;
-        this.recordEvent("thread_compacted", {
+        this._recordCompaction({
           turnId: params?.turnId || this.activeTurnId,
-          compactionCount: this.compactionCount,
         });
-        this._emitStateChange("thread_compacted");
         break;
       }
 
@@ -1183,16 +1331,27 @@ export class ThreadMonitor {
             fillPercent,
             updatedAt: Date.now(),
           };
-          if (fillPercent !== null && fillPercent >= 85 && !this.contextPressureAlerted) {
+          const pressure = this.shouldCompactContext(this.tokenUsage);
+          if (pressure.triggered && !this.contextPressureAlerted) {
             this.contextPressureAlerted = true;
-            this.recordEvent("anomaly_context_pressure", { fillPercent, lastTotal, windowSize });
-            this.pushTrigger("anomaly", {
+            const thresholdDesc =
+              pressure.reason === "tokens"
+                ? `>= ${this.autoCompactMaxTokens} token cap`
+                : pressure.reason === "percent_and_tokens"
+                  ? `>= ${this.autoCompactPercent}% and >= ${this.autoCompactMaxTokens} token cap`
+                  : `>= ${this.autoCompactPercent}% threshold`;
+            const detail = {
               anomalyType: "context_pressure",
+              triggerReason: pressure.reason,
               fillPercent,
               lastTotalTokens: lastTotal,
               modelContextWindow: windowSize,
-              message: `Codex context window is ${fillPercent}% full (${lastTotal}/${windowSize} tokens). Consider wrapping up or starting a fresh thread soon.`,
-            });
+              autoCompactPercent: this.autoCompactPercent,
+              autoCompactMaxTokens: this.autoCompactMaxTokens,
+              message: `Codex context reached ${lastTotal}/${windowSize} tokens (${fillPercent ?? "?"}%, ${thresholdDesc}). Compact in-place or rotate to a fresh thread after landing this milestone.`,
+            };
+            this.recordEvent("anomaly_context_pressure", detail);
+            this.pushTrigger("anomaly", detail);
           }
         }
         break;
@@ -1472,22 +1631,59 @@ export class ThreadMonitor {
             }
           }
           this._checkCommandLoop(entry);
+          const pollCheck = classifyShortPollCommand(
+            entry.command,
+            entry.durationMs,
+            this.shortPollThresholdMs,
+          );
+          if (pollCheck.isShortPoll) {
+            this._recordShortPoll(pollCheck.sample, pollCheck.durationMs);
+          }
+        } else if (item.type === "sleep") {
+          const ms = Number(item.durationMs);
+          if (
+            this.shortPollThresholdMs > 0 &&
+            Number.isFinite(ms) &&
+            ms > 0 &&
+            ms < this.shortPollThresholdMs
+          ) {
+            this._recordShortPoll(`sleep(${Math.round(ms / 1000)}s)`, ms);
+          }
+        } else if (item.type === "dynamicToolCall" || item.type === "mcpToolCall") {
+          const toolName = String(item.tool || "").toLowerCase();
+          if (
+            this.shortPollThresholdMs > 0 &&
+            (toolName === "sleep" || toolName === "wait")
+          ) {
+            const rawArgs =
+              item.arguments && typeof item.arguments === "object"
+                ? item.arguments
+                : {};
+            const ms = Number(
+              rawArgs.duration_ms ??
+                rawArgs.durationMs ??
+                rawArgs.yield_time_ms ??
+                rawArgs.yieldTimeMs ??
+                item.durationMs,
+            );
+            if (Number.isFinite(ms) && ms > 0 && ms < this.shortPollThresholdMs) {
+              this._recordShortPoll(`${toolName}(${ms}ms)`, ms);
+            }
+          }
         } else if (item.type === "fileChange") {
           this.consecutiveReadOnlyChecks = 0;
           this.readOnlyRepeatCounts.clear();
+          this.shortPollTimestamps = [];
+          this.shortPollCountInTurn = 0;
+          this.shortPollsSinceAlert = 0;
+          this.shortPollSignalRecordedInTurn = false;
           this.lastFileChangeSeq = this.seq;
           const paths = extractFilePathsFromChangeItem(item);
           this.recordTouchedFiles(paths, params?.turnId || this.activeTurnId, item.status !== "failed" && item.status !== "declined");
           this._checkScopeViolations(paths, "file_change_completed");
           this._checkEditThrash(paths);
         } else if (item.type === "contextCompaction") {
-          this.contextPressureAlerted = false;
-          this.compactionCount += 1;
-          this.recordEvent("thread_compacted", {
-            itemId: item.id,
-            compactionCount: this.compactionCount,
-          });
-          this._emitStateChange("thread_compacted");
+          this._recordCompaction({ itemId: item.id });
         }
         break;
       }
@@ -2126,6 +2322,79 @@ export class ThreadMonitor {
     }
   }
 
+  shouldCompactContext(tokenUsage = this.tokenUsage) {
+    return evaluateContextPressure(tokenUsage, {
+      autoCompactPercent: this.autoCompactPercent,
+      autoCompactMaxTokens: this.autoCompactMaxTokens,
+    });
+  }
+
+  _recordCompaction(meta = {}) {
+    this.contextPressureAlerted = false;
+    this.compactionCount += 1;
+    if (this.tokenUsage) {
+      this.tokenUsage = {
+        ...this.tokenUsage,
+        staleAfterCompaction: true,
+      };
+    }
+    this.recordEvent("thread_compacted", {
+      ...meta,
+      compactionCount: this.compactionCount,
+    });
+    if (
+      this.rotateAfterCompactions > 0 &&
+      this.compactionCount >= this.rotateAfterCompactions &&
+      !this.rotateRecommendedAlerted
+    ) {
+      this.rotateRecommendedAlerted = true;
+      this.recordEvent("milestone_rotate_recommended", {
+        compactionCount: this.compactionCount,
+        rotateAfterCompactions: this.rotateAfterCompactions,
+        message: `Thread has compacted ${this.compactionCount} times. Once the current milestone finishes, close & archive it via codex_session_close(archive=true) and start a clean thread.`,
+      });
+    }
+    this._emitStateChange("thread_compacted");
+  }
+
+  _recordShortPoll(sample, durationMs = null) {
+    if (!this.shortPollThresholdMs || this.shortPollThresholdMs <= 0) return;
+    const now = this._now();
+    this.shortPollCountInTurn += 1;
+    this.shortPollsSinceAlert += 1;
+    this.shortPollTimestamps.push(now);
+    const cutoff = now - this.shortPollWindowMs;
+    while (this.shortPollTimestamps.length > 0 && this.shortPollTimestamps[0] < cutoff) {
+      this.shortPollTimestamps.shift();
+    }
+
+    if (
+      this.shortPollTimestamps.length >= this.maxShortPollsInWindow &&
+      this.shortPollsSinceAlert >= this.maxShortPollsInWindow
+    ) {
+      this.shortPollsSinceAlert = 0;
+      const windowSec = Math.round(this.shortPollWindowMs / 1000);
+      const thresholdSec = Math.round(this.shortPollThresholdMs / 1000);
+      const detail = {
+        anomalyType: "short_poll_spam",
+        recentShortPolls: this.shortPollTimestamps.length,
+        totalShortPollsInTurn: this.shortPollCountInTurn,
+        windowSec,
+        thresholdSec,
+        latestSample: sample,
+        latestDurationMs: durationMs,
+        message: `Codex issued ${this.shortPollTimestamps.length} short sleep/wait polls (<${thresholdSec}s) within ${windowSec}s (latest: ${sample}), burning repeated high-context turns.`,
+        suggestedCorrection: `Stop short-interval sleep/wait polling (<${thresholdSec}s). Push waiting into a single blocking wrapper script (e.g., \`while kill -0 $PID; do sleep 60; done\`) or wait >=120-300s per check and truncate logs (\`tail -n 40\`).`,
+      };
+      this.recordEvent("anomaly_short_poll_spam", detail);
+      if (!this.shortPollSignalRecordedInTurn) {
+        this.shortPollSignalRecordedInTurn = true;
+        this.recordFailureSignal("short_poll_spam", detail);
+      }
+      this._emitAnomaly(detail);
+    }
+  }
+
   _checkEditThrash(paths) {
     for (const p of paths) {
       const next = (this.fileChangeCounts.get(p) || 0) + 1;
@@ -2411,6 +2680,9 @@ export class ThreadMonitor {
       completionGate,
       structuredDelivery,
       suggestHandoff: this.failureSignals.length >= 3,
+      suggestRotate:
+        this.rotateAfterCompactions > 0 &&
+        this.compactionCount >= this.rotateAfterCompactions,
       activitySummary: {
         activeItem: activeItem
           ? {
@@ -2459,6 +2731,9 @@ export class ThreadMonitor {
           ? "Quiet heartbeat: Codex is progressing smoothly with zero anomalies. Do NOT disturb or steer — simply call codex_watch again to continue waiting."
           : "Heartbeat shows recent errors or drift. Inspect carefully and call codex_steer or codex_interrupt if needed.";
       case "turn_completed":
+        if (this.rotateAfterCompactions > 0 && this.compactionCount >= this.rotateAfterCompactions) {
+          return `Turn completed (${this.compactionCount} compactions). Verify real diff/tests, then retire & archive this thread via codex_session_close(archive=true) before starting the next milestone.`;
+        }
         return learningSummary?.suggestRecordLesson
           ? "Turn completed. Verify real diff/tests first; also review failure signals via codex_harness_manage(action='candidates') and record reusable lessons with codex_harness_record."
           : "Turn completed. Inspect real diff/tests (via codex_inspect or git diff), then either accept or send follow-up review via codex_dispatch.";
@@ -2522,11 +2797,19 @@ export class ThreadMonitor {
       cwd: this.cwd,
       model: this.model,
       effort: this.effort,
+      serviceTier: this.serviceTier,
       sandbox: this.sandbox,
       mode: this.mode,
       heartbeatSec: this.heartbeatSec,
       stallSec: this.stallSec,
       allowedPaths: this.allowedPaths,
+      autoCompact: this.autoCompact,
+      autoCompactPercent: this.autoCompactPercent,
+      autoCompactMaxTokens: this.autoCompactMaxTokens,
+      compactionCount: this.compactionCount,
+      suggestRotate:
+        this.rotateAfterCompactions > 0 &&
+        this.compactionCount >= this.rotateAfterCompactions,
       turnStatus: this.turnStatus,
       activeTurnId: this.activeTurnId,
       pendingRequests: this.pendingRequests.size,

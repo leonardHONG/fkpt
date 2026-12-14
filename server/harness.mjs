@@ -834,6 +834,19 @@ export function buildCandidateLessonsFromSignals(signals = []) {
         suggestedGuard: null,
         evidence: sig.detail,
       };
+    } else if (sig.kind === "short_poll_spam") {
+      candidate = {
+        category: "command",
+        severity: "high",
+        trigger: "Waiting on long-running jobs, builds, or remote commands",
+        mistake:
+          sig.detail?.message ||
+          "Polled long-running tasks with rapid short sleep/wait tool calls inside a large context",
+        suggestedRule:
+          "Never poll long-running commands with short sleep(<60s)/wait loops. Push waiting into a single blocking wrapper script (`while kill -0 $PID; do sleep 60; done`) or use coarse waits >=120-300s and truncate verbose logs.",
+        suggestedGuard: null,
+        evidence: sig.detail,
+      };
     } else if (sig.kind === "stall_detected") {
       candidate = {
         category: "command",
