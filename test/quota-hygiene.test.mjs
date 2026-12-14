@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { describe, it } from "node:test";
 import { buildCandidateLessonsFromSignals } from "../server/harness.mjs";
+import { TOOL_DEFINITIONS } from "../server/index.mjs";
 import {
   SupervisorService,
   compareSemver,
@@ -515,5 +516,167 @@ describe("SupervisorService quota hygiene & lifecycle archival", () => {
         (r) => r.method === "thread/archive" && r.params.threadId === src.threadId,
       ),
     );
+  });
+
+  it("fixes PR #1 edge cases: reanchor=false compact, idempotent serviceTier=null re-attach, compaction dedup, fork serviceTier, review cleanup, and schemas", async () => {
+    // 1. MCP tool schemas allow explicit null for serviceTier on start/dispatch/handoff/review
+    for (const toolName of [
+      "codex_session_start",
+      "codex_dispatch",
+      "codex_handoff",
+      "codex_review",
+    ]) {
+      const tool = TOOL_DEFINITIONS.find((t) => t.name === toolName);
+      assert.ok(tool, `missing tool ${toolName}`);
+      const prop = tool.inputSchema.properties.serviceTier;
+      assert.ok(prop, `${toolName} must expose serviceTier`);
+      assert.ok(Array.isArray(prop.type) && prop.type.includes("null"), `${toolName}.serviceTier must allow null`);
+      assert.ok(prop.enum.includes(null), `${toolName}.serviceTier enum must include null`);
+    }
+
+    const client = new MockCodexClient();
+    let tid = 1;
+    let turn = 1;
+    client.rpcHandlers.set("thread/start", (p) => ({
+      thread: { id: `thr_fix_${tid++}`, cwd: p.cwd },
+      cwd: p.cwd,
+    }));
+    client.rpcHandlers.set("thread/resume", (p) => ({
+      thread: { id: p.threadId, cwd: p.cwd || "/repo" },
+      cwd: p.cwd || "/repo",
+    }));
+    client.rpcHandlers.set("thread/fork", (p) => ({
+      thread: { id: `thr_fork_${tid++}`, cwd: p.cwd },
+      cwd: p.cwd,
+    }));
+    client.rpcHandlers.set("thread/read", (p) => ({
+      thread: { id: p.threadId, cwd: "/repo", name: "Source" },
+    }));
+    client.rpcHandlers.set("thread/turns/list", () => ({ data: [] }));
+    client.rpcHandlers.set("turn/start", () => ({
+      turn: { id: `turn_fix_${turn++}`, status: "inProgress" },
+    }));
+
+    const svc = new SupervisorService({ client, runtimeStatePath: null });
+    // Seed cached daemon default effort to test non-sticky fallback when monitor.effort starts null
+    svc._modelCatalogCache = { data: { defaultEffort: "medium", models: [] }, expiresAt: Date.now() + 60_000 };
+
+    // 2. Explicit serviceTier: null opt-out on autonomous MUST survive idempotent re-attach!
+    const optOut = await svc.startSession({
+      cwd: "/repo",
+      mode: "autonomous",
+      serviceTier: null,
+      useHarness: false,
+    });
+    assert.equal(optOut.serviceTier, null);
+    const reattached = await svc.startSession({
+      threadId: optOut.threadId,
+      useHarness: false,
+    });
+    assert.equal(reattached.serviceTier, null);
+
+    // 3. Per-turn effort spike on a thread with monitor.effort===null captures cached daemon defaultEffort
+    await svc.dispatch({ threadId: optOut.threadId, prompt: "Hard bug", effort: "max", snapshot: false });
+    await svc.dispatch({ threadId: optOut.threadId, prompt: "Follow-up", snapshot: false });
+    const turns = client.requests.filter((r) => r.method === "turn/start");
+    assert.equal(turns[0].params.effort, "max");
+    assert.equal(turns[1].params.effort, "medium");
+
+    // 4. compactSession(reanchor: false) still clears contextPressureAlerted and marks staleAfterCompaction
+    const mon = svc.monitors.get(optOut.threadId);
+    mon.contextPressureAlerted = true;
+    mon.tokenUsage = { lastTotalTokens: 200000, modelContextWindow: 250000, fillPercent: 80 };
+    await svc.compactSession({ threadId: optOut.threadId, reanchor: false });
+    assert.equal(mon.contextPressureAlerted, false);
+    assert.equal(mon.tokenUsage.staleAfterCompaction, true);
+    assert.ok(mon.events.some((e) => e.type === "context_compact_requested"));
+
+    // 5. Paired item/completed(contextCompaction) + thread/compacted for the same compaction count ONCE, not twice
+    let now = 500_000;
+    const dedupMon = new ThreadMonitor({
+      threadId: "thr_dedup_compact",
+      cwd: "/repo",
+      rotateAfterCompactions: 3,
+      nowFn: () => now,
+    });
+    dedupMon.resetTurnTelemetry("t_1");
+    dedupMon.handleNotification("item/completed", {
+      turnId: "t_1",
+      item: { id: "cmp_1", type: "contextCompaction" },
+    });
+    now += 50;
+    dedupMon.handleNotification("thread/compacted", { turnId: "t_1" });
+    assert.equal(dedupMon.compactionCount, 1);
+    now += 10_000;
+    dedupMon.handleNotification("item/completed", {
+      turnId: "t_2",
+      item: { id: "cmp_2", type: "contextCompaction" },
+    });
+    now += 50;
+    dedupMon.handleNotification("thread/compacted", { turnId: "t_2" });
+    assert.equal(dedupMon.compactionCount, 2);
+    assert.equal(dedupMon.getBriefSummary().suggestRotate, false);
+
+    // 6. forkSession forwards serviceTier to thread/fork RPC
+    const autoBase = await svc.startSession({
+      cwd: "/repo",
+      mode: "autonomous",
+      effort: "high",
+      useHarness: false,
+    });
+    assert.equal(
+      client.requests.filter((r) => r.method === "thread/start").at(-1).params.config.model_reasoning_effort,
+      "high",
+    );
+    await svc.forkSession({ threadId: autoBase.threadId, useHarness: false });
+    const forkReq = client.requests.find((r) => r.method === "thread/fork");
+    assert.equal(forkReq.params.serviceTier, "default");
+
+    // 7. reviewSession validates commitSha before creating a thread, cleans up on dispatch failure,
+    //    and reports autoArchive=false on standalone waitForResult timeout
+    const threadStartsBefore = client.requests.filter((r) => r.method === "thread/start").length;
+    await assert.rejects(
+      () => svc.reviewSession({ cwd: "/repo", engine: "native_review", target: "commit" }),
+      /commitSha is required/,
+    );
+    assert.equal(
+      client.requests.filter((r) => r.method === "thread/start").length,
+      threadStartsBefore,
+      "Missing commitSha must fail before spawning a reviewer thread",
+    );
+
+    const origTurnStart = client.rpcHandlers.get("turn/start");
+    client.rpcHandlers.set("turn/start", () => {
+      throw new Error("turn start boom");
+    });
+    await assert.rejects(
+      () => svc.reviewSession({ cwd: "/repo", waitForResult: false }),
+      /turn start boom/,
+    );
+    const leakedId = client.requests
+      .filter((r) => r.method === "thread/start")
+      .at(-1).params;
+    assert.ok(leakedId);
+    assert.ok(
+      client.requests.some((r) => r.method === "thread/archive"),
+      "Failed review dispatch must archive the spawned empty reviewer thread",
+    );
+    client.rpcHandlers.set("turn/start", origTurnStart);
+
+    const origWatch = ThreadMonitor.prototype.watch;
+    ThreadMonitor.prototype.watch = async function fakeTimeoutWatch() {
+      return this.buildDigest("heartbeat", []);
+    };
+    try {
+      const standaloneTimeout = await svc.reviewSession({
+        cwd: "/repo",
+        waitForResult: true,
+        waitSeconds: 5,
+      });
+      assert.equal(standaloneTimeout.status, "inProgress");
+      assert.equal(standaloneTimeout.autoArchive, false);
+    } finally {
+      ThreadMonitor.prototype.watch = origWatch;
+    }
   });
 });

@@ -708,6 +708,7 @@ export class ThreadMonitor {
     this.contextPressureAlerted = false;
     this.compactionCount = 0;
     this.rotateRecommendedAlerted = false;
+    this._lastCompactionDedup = { source: null, turnId: null, itemId: null, ts: 0 };
     this.failureSignals = []; // structured records for post-turn harness learning
 
     // Telemetry buffers
@@ -1309,6 +1310,7 @@ export class ThreadMonitor {
 
       case "thread/compacted": {
         this._recordCompaction({
+          source: "thread/compacted",
           turnId: params?.turnId || this.activeTurnId,
         });
         break;
@@ -1683,7 +1685,11 @@ export class ThreadMonitor {
           this._checkScopeViolations(paths, "file_change_completed");
           this._checkEditThrash(paths);
         } else if (item.type === "contextCompaction") {
-          this._recordCompaction({ itemId: item.id });
+          this._recordCompaction({
+            source: "contextCompaction",
+            itemId: item.id,
+            turnId: params?.turnId || this.activeTurnId,
+          });
         }
         break;
       }
@@ -2331,13 +2337,32 @@ export class ThreadMonitor {
 
   _recordCompaction(meta = {}) {
     this.contextPressureAlerted = false;
-    this.compactionCount += 1;
     if (this.tokenUsage) {
       this.tokenUsage = {
         ...this.tokenUsage,
         staleAfterCompaction: true,
       };
     }
+
+    const now = this._now();
+    const prev = this._lastCompactionDedup;
+    const sameItem = Boolean(meta.itemId && meta.itemId === prev.itemId);
+    const sameCompactionCrossChannel =
+      Boolean(meta.source && prev.source && meta.source !== prev.source) &&
+      now - prev.ts < 5000 &&
+      (!meta.turnId || !prev.turnId || meta.turnId === prev.turnId);
+    if (sameItem || sameCompactionCrossChannel) {
+      if (meta.itemId && !prev.itemId) prev.itemId = meta.itemId;
+      return;
+    }
+
+    this._lastCompactionDedup = {
+      source: meta.source || null,
+      turnId: meta.turnId || null,
+      itemId: meta.itemId || null,
+      ts: now,
+    };
+    this.compactionCount += 1;
     this.recordEvent("thread_compacted", {
       ...meta,
       compactionCount: this.compactionCount,

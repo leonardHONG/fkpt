@@ -855,10 +855,14 @@ export class SupervisorService {
       this.defaultRotateAfterCompactions,
       { min: 1, max: 100, allowZero: true },
     );
+    const upgradedToAutonomous =
+      Boolean(existingMonitor) &&
+      existingMonitor.mode !== "autonomous" &&
+      mode === "autonomous";
     const serviceTier =
       args.serviceTier !== undefined
         ? normalizeServiceTier(args.serviceTier)
-        : existingMonitor?.serviceTier
+        : existingMonitor && (existingMonitor.serviceTier || !upgradedToAutonomous)
           ? existingMonitor.serviceTier
           : this.defaultServiceTier || (mode === "autonomous" ? "default" : null);
     let cwd = path.resolve(args.cwd ?? existingMonitor?.cwd ?? process.cwd());
@@ -949,6 +953,9 @@ export class SupervisorService {
         projectId: args.projectId || null,
         serviceName: "antigravity-codex-supervisor",
       };
+      if (args.effort) {
+        startParams.config = { model_reasoning_effort: String(args.effort).trim() };
+      }
       if (serviceTier) {
         startParams.serviceTier = serviceTier;
       }
@@ -1211,6 +1218,9 @@ export class SupervisorService {
     // Per-turn effort override does NOT permanently overwrite monitor.effort so a single
     // high/max debugging turn automatically reverts to the session baseline on the next turn.
     const requestedTurnEffort = args.effort ? String(args.effort).trim() : null;
+    if (requestedTurnEffort && !monitor.effort && this._modelCatalogCache?.data?.defaultEffort) {
+      monitor.effort = this._modelCatalogCache.data.defaultEffort;
+    }
     const effectiveEffort = requestedTurnEffort || monitor.effort || null;
     if (args.model) monitor.model = String(args.model).trim();
     monitor.lastTurnEffort = effectiveEffort;
@@ -1222,7 +1232,7 @@ export class SupervisorService {
       model: effectiveModel,
       effort: effectiveEffort,
     };
-    // Explicit `serviceTier: null` / `""` on dispatch opts out for this turn (inherits daemon default)
+    // Explicit `serviceTier: null` / `""` on dispatch omits per-turn tier fields (inherits the thread's tier)
     if (args.serviceTier !== undefined) {
       const requestedTurnTier = normalizeServiceTier(args.serviceTier);
       if (requestedTurnTier) {
@@ -2210,6 +2220,8 @@ export class SupervisorService {
             reanchorError = err.message;
           }
         }
+      }
+      if (monitor) {
         monitor.contextPressureAlerted = false;
         if (monitor.tokenUsage) {
           monitor.tokenUsage = {
@@ -2254,6 +2266,9 @@ export class SupervisorService {
 
     const targetType = args.target || "uncommittedChanges";
     const engine = args.engine || (args.structured === false ? "native_review" : "structured");
+    if (targetType === "commit" && !args.commitSha) {
+      throw new Error("commitSha is required for target='commit'");
+    }
     const waitForResult = args.waitForResult ?? false;
     const requestedAutoArchive = args.autoArchive ?? true;
     const effectiveAutoArchive = Boolean(
@@ -2284,68 +2299,82 @@ export class SupervisorService {
     const reviewerMonitor = this.monitors.get(reviewerThreadId);
     let turnId = null;
 
-    if (engine === "native_review") {
-      let targetObj;
-      if (targetType === "baseBranch") {
-        targetObj = { type: "baseBranch", branch: args.baseBranch || "main" };
-      } else if (targetType === "commit") {
-        if (!args.commitSha) throw new Error("commitSha is required for target='commit'");
-        targetObj = { type: "commit", sha: args.commitSha, title: args.commitTitle || null };
-      } else if (targetType === "custom") {
-        targetObj = {
-          type: "custom",
-          instructions:
-            args.customInstructions || "Review all recent changes for bugs and edge cases.",
-        };
+    try {
+      if (engine === "native_review") {
+        let targetObj;
+        if (targetType === "baseBranch") {
+          targetObj = { type: "baseBranch", branch: args.baseBranch || "main" };
+        } else if (targetType === "commit") {
+          targetObj = { type: "commit", sha: args.commitSha, title: args.commitTitle || null };
+        } else if (targetType === "custom") {
+          targetObj = {
+            type: "custom",
+            instructions:
+              args.customInstructions || "Review all recent changes for bugs and edge cases.",
+          };
+        } else {
+          targetObj = { type: "uncommittedChanges" };
+        }
+
+        const revResp = await this.client.request("review/start", {
+          threadId: reviewerThreadId,
+          delivery: "inline",
+          target: targetObj,
+        });
+        turnId = revResp?.turn?.id || null;
+        if (turnId && reviewerMonitor) {
+          reviewerMonitor.resetTurnTelemetry(turnId);
+        }
       } else {
-        targetObj = { type: "uncommittedChanges" };
-      }
+        const scopeHint =
+          allowedPaths.length > 0
+            ? `Allowed edit scope for this task: ${allowedPaths.join(", ")}. Flag any edits outside these paths in scopeViolations.`
+            : "Flag any unrelated refactors, debug leftovers, or accidental edits in scopeViolations.";
+        let targetDesc;
+        if (targetType === "baseBranch") {
+          targetDesc = `Inspect git diff against base branch "${args.baseBranch || "main"}" (e.g., \`git diff ${args.baseBranch || "main"}...HEAD\` plus working tree changes).`;
+        } else if (targetType === "commit") {
+          targetDesc = `Inspect commit "${args.commitSha}" (e.g., \`git show ${args.commitSha}\`).`;
+        } else if (targetType === "custom") {
+          targetDesc = String(args.customInstructions || "Inspect the workspace changes.");
+        } else {
+          targetDesc = "Inspect all uncommitted changes (`git status` and `git diff`, plus any newly added untracked files).";
+        }
 
-      const revResp = await this.client.request("review/start", {
+        const reviewPrompt = [
+          "Perform an independent blind code review.",
+          targetDesc,
+          scopeHint,
+          args.customInstructions && targetType !== "custom"
+            ? `Additional focus: ${args.customInstructions}`
+            : "",
+          "Return ONLY valid JSON conforming strictly to the provided outputSchema.",
+        ]
+          .filter(Boolean)
+          .join("\n");
+
+        const dispatched = await this.dispatch({
+          threadId: reviewerThreadId,
+          prompt: reviewPrompt,
+          cwd,
+          outputSchema: BLIND_REVIEW_OUTPUT_SCHEMA,
+          snapshot: false,
+        });
+        turnId = dispatched.turnId;
+      }
+    } catch (err) {
+      await this.closeSession({
         threadId: reviewerThreadId,
-        delivery: "inline",
-        target: targetObj,
+        interruptIfRunning: false,
+        archive: requestedAutoArchive,
+        removeWorktree: false,
+      }).catch((cleanupErr) => {
+        sourceMonitor?.recordEvent("blind_review_cleanup_failed", {
+          reviewerThreadId,
+          error: cleanupErr?.message || String(cleanupErr),
+        });
       });
-      turnId = revResp?.turn?.id || null;
-      if (turnId && reviewerMonitor) {
-        reviewerMonitor.resetTurnTelemetry(turnId);
-      }
-    } else {
-      const scopeHint =
-        allowedPaths.length > 0
-          ? `Allowed edit scope for this task: ${allowedPaths.join(", ")}. Flag any edits outside these paths in scopeViolations.`
-          : "Flag any unrelated refactors, debug leftovers, or accidental edits in scopeViolations.";
-      let targetDesc;
-      if (targetType === "baseBranch") {
-        targetDesc = `Inspect git diff against base branch "${args.baseBranch || "main"}" (e.g., \`git diff ${args.baseBranch || "main"}...HEAD\` plus working tree changes).`;
-      } else if (targetType === "commit") {
-        targetDesc = `Inspect commit "${args.commitSha}" (e.g., \`git show ${args.commitSha}\`).`;
-      } else if (targetType === "custom") {
-        targetDesc = String(args.customInstructions || "Inspect the workspace changes.");
-      } else {
-        targetDesc = "Inspect all uncommitted changes (`git status` and `git diff`, plus any newly added untracked files).";
-      }
-
-      const reviewPrompt = [
-        "Perform an independent blind code review.",
-        targetDesc,
-        scopeHint,
-        args.customInstructions && targetType !== "custom"
-          ? `Additional focus: ${args.customInstructions}`
-          : "",
-        "Return ONLY valid JSON conforming strictly to the provided outputSchema.",
-      ]
-        .filter(Boolean)
-        .join("\n");
-
-      const dispatched = await this.dispatch({
-        threadId: reviewerThreadId,
-        prompt: reviewPrompt,
-        cwd,
-        outputSchema: BLIND_REVIEW_OUTPUT_SCHEMA,
-        snapshot: false,
-      });
-      turnId = dispatched.turnId;
+      throw err;
     }
 
     if (sourceMonitor) {
@@ -2413,6 +2442,8 @@ export class SupervisorService {
     }
 
     const finalStatus = reviewerMonitor?.turnStatus || "inProgress";
+    const reportedAutoArchive =
+      watchTimedOut && !sourceMonitor ? false : effectiveAutoArchive;
     const nextStep = waitForResult
       ? watchTimedOut
         ? `Blind review is still inProgress after waitSeconds on ${reviewerThreadId}. Call codex_watch(threadId="${reviewerThreadId}") to continue waiting${effectiveAutoArchive && sourceMonitor ? ` (will auto-archive after attaching report to ${sourceThreadId})` : ` and close with codex_session_close(threadId="${reviewerThreadId}", archive=true) once done`}.`
@@ -2429,7 +2460,7 @@ export class SupervisorService {
       target: targetType,
       cwd,
       status: finalStatus,
-      autoArchive: effectiveAutoArchive,
+      autoArchive: reportedAutoArchive,
       archived,
       report,
       nextStep,
@@ -2864,7 +2895,14 @@ export class SupervisorService {
       extraInstructions: args.extraInstructions || "",
     });
 
-    const forkResp = await this.client.request("thread/fork", {
+    const forkServiceTier =
+      args.serviceTier !== undefined
+        ? normalizeServiceTier(args.serviceTier)
+        : existingMonitor?.serviceTier ??
+          this.defaultServiceTier ??
+          (mode === "autonomous" ? "default" : null);
+
+    const forkParams = {
       threadId: sourceThreadId,
       cwd,
       model,
@@ -2874,7 +2912,11 @@ export class SupervisorService {
       ephemeral: args.ephemeral ?? false,
       excludeTurns: true,
       threadSource: args.threadSource ?? "user",
-    });
+    };
+    if (forkServiceTier) {
+      forkParams.serviceTier = forkServiceTier;
+    }
+    const forkResp = await this.client.request("thread/fork", forkParams);
 
     const forkedThread = forkResp?.thread || {};
     const forkedId = forkedThread.id;
@@ -2920,12 +2962,7 @@ export class SupervisorService {
       cwd: resolvedCwd,
       model: resolvedModel,
       effort: resolvedEffort,
-      serviceTier:
-        args.serviceTier !== undefined
-          ? normalizeServiceTier(args.serviceTier)
-          : existingMonitor?.serviceTier ??
-            this.defaultServiceTier ??
-            (mode === "autonomous" ? "default" : null),
+      serviceTier: forkServiceTier,
       sandbox,
       mode,
       heartbeatSec,

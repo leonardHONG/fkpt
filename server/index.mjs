@@ -103,10 +103,10 @@ export const TOOL_DEFINITIONS = [
           description: "Optional baseline reasoning effort for this session (e.g., low, medium, high, xhigh, max). Individual `codex_dispatch` turns can override effort temporarily and automatically revert to this baseline.",
         },
         serviceTier: {
-          type: "string",
-          enum: ["default", "flex", "priority"],
+          type: ["string", "null"],
+          enum: ["default", "flex", "priority", null],
           description:
-            "Optional Codex service tier override (`default` = standard 1x quota, `flex`, or `priority` = Fast Mode). Autonomous sessions default to `default` (standard 1x) unless explicitly overridden, preventing background runs from inheriting Fast Mode from `~/.codex/config.toml`.",
+            "Optional Codex service tier override (`default` = standard 1x quota, `flex`, `priority` = Fast Mode, or `null` to opt out and inherit `~/.codex/config.toml`). Autonomous sessions default to `default` (standard 1x) unless explicitly overridden.",
         },
         sandbox: {
           type: "string",
@@ -350,7 +350,7 @@ export const TOOL_DEFINITIONS = [
           type: ["string", "null"],
           enum: ["default", "flex", "priority", null],
           description:
-            "Optional single-turn service tier override sent via `serviceTierForTurn` (`default` = standard 1x speed, `flex`, or `priority`; pass `null` to opt out for this turn and inherit daemon default).",
+            "Optional single-turn service tier override sent via `serviceTierForTurn` (`default` = standard 1x speed, `flex`, or `priority`). Pass `null` to omit per-turn overrides (inherits the thread's tier; to temporarily use Fast Mode on a `default` thread, pass `priority` explicitly).",
         },
         allowedPaths: {
           type: "array",
@@ -576,6 +576,12 @@ export const TOOL_DEFINITIONS = [
           description: "Archive the polluted thread on the daemon after closing (default: true).",
           default: true,
         },
+        serviceTier: {
+          type: ["string", "null"],
+          enum: ["default", "flex", "priority", null],
+          description:
+            "Optional service tier override for the replacement clean thread (defaults to inheriting the previous thread's tier).",
+        },
         requirePlanApproval: { type: "boolean" },
         verifyCommands: { type: "array", items: { type: "string" } },
         structuredDelivery: { type: "boolean" },
@@ -655,9 +661,9 @@ export const TOOL_DEFINITIONS = [
           description: "Optional model override for the blind reviewer thread.",
         },
         serviceTier: {
-          type: "string",
-          enum: ["default", "flex", "priority"],
-          description: "Optional service tier override for the blind reviewer (default: `default` standard 1x).",
+          type: ["string", "null"],
+          enum: ["default", "flex", "priority", null],
+          description: "Optional service tier override for the blind reviewer (`default` = standard 1x by default, or `null` to inherit daemon default).",
         },
         autoArchive: {
           type: "boolean",

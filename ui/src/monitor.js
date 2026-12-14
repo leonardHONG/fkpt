@@ -1990,7 +1990,6 @@ function renderThreadLists(snap) {
 function buildPrioritizedNotices(sel, { boundAttrs, disabledAttr, forkBtnText }) {
   if (!sel) return { primaryHtml: "", tuckedMenuItems: [] };
   const running = isRunningStatus(sel.turnStatus);
-  const ctxPct = sel.contextUsage?.fillPercent;
   const list = [];
 
   if (sel.writerLocked) {
@@ -2007,17 +2006,48 @@ function buildPrioritizedNotices(sel, { boundAttrs, disabledAttr, forkBtnText })
       menuItem: `<button type="button" class="menu-item warn" data-action="fork" ${boundAttrs} ${disabledAttr}>${icon("fork", 13)}<span>Fork 解除桌面写锁</span></button>`,
     });
   }
-  if (ctxPct != null && ctxPct >= 85 && sel.source === "supervised") {
+  const ctxUsage = sel.contextUsage;
+  const ctxPct = ctxUsage?.fillPercent;
+  const ctxTokens = ctxUsage?.lastTotalTokens;
+  const compactPctThreshold = sel.autoCompactPercent ?? 70;
+  const compactTokensThreshold = sel.autoCompactMaxTokens ?? 180000;
+  const hitCtxPct =
+    ctxPct != null && compactPctThreshold > 0 && ctxPct >= compactPctThreshold;
+  const hitCtxTokens =
+    ctxTokens != null &&
+    compactTokensThreshold > 0 &&
+    ctxTokens >= compactTokensThreshold;
+  if (
+    sel.source === "supervised" &&
+    !ctxUsage?.staleAfterCompaction &&
+    (hitCtxPct || hitCtxTokens)
+  ) {
+    const ctxSummary =
+      hitCtxTokens && !hitCtxPct
+        ? `${Math.round(ctxTokens / 1000)}K tokens`
+        : ctxPct != null
+          ? `${ctxPct}%${ctxTokens != null ? ` (${Math.round(ctxTokens / 1000)}K)` : ""}`
+          : `${Math.round(ctxTokens / 1000)}K tokens`;
     list.push({
       strip: `
         <div class="whisper-strip warn">
-          <div class="whisper-strip-copy">${icon("compress", 13)}<span>上下文占用 ${ctxPct}%，建议原地压缩</span></div>
+          <div class="whisper-strip-copy">${icon("compress", 13)}<span>上下文已达 ${esc(ctxSummary)}，建议原地压缩</span></div>
           <div class="whisper-strip-actions">
             <button type="button" class="btn-warn btn-xs" data-action="compact" ${boundAttrs} ${disabledAttr}>立即压缩</button>
           </div>
         </div>
       `,
-      menuItem: `<button type="button" class="menu-item warn" data-action="compact" ${boundAttrs} ${disabledAttr}>${icon("compress", 13)}<span>上下文高压 (${ctxPct}%) · 压缩</span></button>`,
+      menuItem: `<button type="button" class="menu-item warn" data-action="compact" ${boundAttrs} ${disabledAttr}>${icon("compress", 13)}<span>上下文高压 (${esc(ctxSummary)}) · 压缩</span></button>`,
+    });
+  }
+  if (sel.suggestRotate && sel.source === "supervised" && !running) {
+    list.push({
+      strip: `
+        <div class="whisper-strip info">
+          <div class="whisper-strip-copy">${icon("refresh", 13)}<span>已压缩 ${sel.compactionCount || 0} 次，建议里程碑后归档换新线程</span></div>
+        </div>
+      `,
+      menuItem: `<button type="button" class="menu-item" data-action="detach" ${boundAttrs} ${disabledAttr}>${icon("refresh", 13)}<span>已压缩 ${sel.compactionCount || 0} 次 · 结束本线程</span></button>`,
     });
   }
   if (sel.suggestHandoff && sel.source === "supervised" && !running) {
