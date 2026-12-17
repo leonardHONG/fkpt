@@ -8,6 +8,7 @@ import {
   splitUnifiedDiffByFile,
 } from "./formatters.mjs";
 import { createHostBridge } from "./host-bridge.mjs";
+import { portablePath, resolveFilePath } from "./paths.mjs";
 import { icon } from "./icons.mjs";
 import {
   acceptSnapshot,
@@ -23,12 +24,13 @@ import {
 
 const state = createMonitorUiState();
 const host = createHostBridge();
+const submitShortcut = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘↵" : "Ctrl+Enter";
 const hostContextPayloads = new Map();
 const copyPayloads = new Map();
 
 function shortCwd(cwd) {
   if (!cwd) return "";
-  const parts = String(cwd).replace(/\/+$/, "").split("/");
+  const parts = portablePath(cwd).replace(/\/+$/, "").split("/");
   return parts.slice(-2).join("/");
 }
 
@@ -253,7 +255,7 @@ function buildStaticShell() {
         </div>
         <div class="ns-field">
           <label for="ns-cwd">工作目录</label>
-          <input id="ns-cwd" type="text" list="ns-cwd-list" placeholder="/path/to/repo" autocomplete="off" />
+          <input id="ns-cwd" type="text" list="ns-cwd-list" placeholder="例如 D:\\项目\\demo 或 /path/to/repo" autocomplete="off" />
           <datalist id="ns-cwd-list"></datalist>
         </div>
         <div class="ns-grid-2">
@@ -267,7 +269,7 @@ function buildStaticShell() {
           </div>
         </div>
         <div class="ns-field">
-          <label for="ns-prompt">首条任务指令（可选，⌘↵ 创建）</label>
+          <label for="ns-prompt">首条任务指令（可选，${submitShortcut} 创建）</label>
           <textarea id="ns-prompt" placeholder="描述你想让 Codex 完成的任务，留空则创建待命会话…"></textarea>
         </div>
         <details class="ns-advanced">
@@ -343,7 +345,7 @@ function buildStaticShell() {
                 <input id="attach-mentions" class="attach-input" type="text" placeholder="@文件引用（逗号分隔，如 src/auth.ts）" autocomplete="off" />
                 <input id="attach-images" class="attach-input" type="text" placeholder="本地截图路径（逗号分隔）" autocomplete="off" />
               </div>
-              <textarea id="steer-input" class="composer-input" rows="1" placeholder="给 Codex 发指令… ⌘↵ 发送"></textarea>
+              <textarea id="steer-input" class="composer-input" rows="1" placeholder="给 Codex 发指令… ${submitShortcut} 发送"></textarea>
               <div class="composer-foot">
                 <div class="composer-foot-left">
                   <button id="btn-toggle-attach" type="button" class="btn-icon" title="附带 @文件引用 或 本地截图">${icon("paperclip", 13)}</button>
@@ -358,7 +360,7 @@ function buildStaticShell() {
                 </div>
                 <div class="composer-foot-right">
                   <button id="btn-steer-queue" type="button" class="btn-ghost btn-xs hidden" title="等当前命令跑完后再读取">排队</button>
-                  <button id="btn-steer-interrupt" type="button" class="btn-primary btn-send-circle" title="发送（⌘↵）">${icon("arrowUp", 14)}</button>
+                  <button id="btn-steer-interrupt" type="button" class="btn-primary btn-send-circle" title="发送（${submitShortcut}）">${icon("arrowUp", 14)}</button>
                 </div>
               </div>
             </div>
@@ -1071,7 +1073,7 @@ function buildStaticShell() {
     const entry = {
       id: `cmt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       diffHash: anchor.diffHash,
-      mentionPath: sel.diffRepoRoot ? sel.diffRepoRoot + "/" + anchor.file : anchor.file,
+      mentionPath: resolveFilePath(sel.diffRepoRoot, anchor.file),
       segments: anchor.segments,
       sectionIndex: anchor.sectionIndex,
       file: anchor.file,
@@ -1565,15 +1567,15 @@ function updateComposerState() {
     if (isLocked) {
       btnInt.className = "btn-primary btn-send-pill";
       btnInt.innerHTML = `${icon("fork", 12)}<span>Fork 发送</span>`;
-      btnInt.title = "基于完整上下文在共享守护进程 Fork 并发送";
+      btnInt.title = "保留完整上下文，创建分支并发送";
     } else if (running) {
       btnInt.className = "btn-primary btn-send-pill";
       btnInt.innerHTML = `${icon("bolt", 12)}<span>打断发送</span>`;
-      btnInt.title = "立即打断当前命令并发送（⌘↵）";
+      btnInt.title = `立即打断当前命令并发送（${submitShortcut}）`;
     } else {
       btnInt.className = "btn-primary btn-send-circle";
       btnInt.innerHTML = icon("arrowUp", 14);
-      btnInt.title = "发送（⌘↵）";
+      btnInt.title = `发送（${submitShortcut}）`;
     }
   }
   if (btnQ) {
@@ -1612,7 +1614,7 @@ function renderAll() {
 
   const daemonInfo = snap.daemon?.connected
     ? `${snap.daemon.activeTransport || "daemon"}${snap.daemon.daemonVersion ? ` v${snap.daemon.daemonVersion}` : ""}`
-    : "Daemon 未连接";
+    : snap.daemon?.connectError || "Codex 未连接";
   titleText.textContent = switchingTarget
     ? switchingTarget.name || switchingTarget.id.slice(0, 12)
     : sel
@@ -2572,7 +2574,7 @@ function renderStructuredDeliveryDisclosure(sel) {
                 d.changedFiles?.length
                   ? `<div class="file-chips">${d.changedFiles
                       .map((f) => {
-                        const abs = f.startsWith("/") ? f : cwd ? `${cwd.replace(/\/+$/, "")}/${f}` : f;
+                        const abs = resolveFilePath(cwd, f);
                         return `<button type="button" class="file-chip" data-open-file="${esc(abs)}">${esc(f)}</button>`;
                       })
                       .join("")}</div>`
@@ -2878,7 +2880,7 @@ function renderWorkbenchTab(sel) {
         <div class="file-chips">
           ${fallbackFiles
             .map((f) => {
-              const abs = f.startsWith("/") ? f : cwd ? `${cwd.replace(/\/+$/, "")}/${f}` : f;
+              const abs = resolveFilePath(cwd, f);
               return `<button type="button" class="file-chip" data-open-file="${esc(abs)}">${esc(f)}</button>`;
             })
             .join("")}
@@ -2897,7 +2899,7 @@ function renderWorkbenchTab(sel) {
                 : activeAnchor.file === sec.file),
           );
           const open = isSectionExpanded(state, key, def || hasActiveHere || fileComments.length > 0);
-          const abs = sec.file.startsWith("/") ? sec.file : cwd ? `${cwd.replace(/\/+$/, "")}/${sec.file}` : sec.file;
+          const abs = resolveFilePath(cwd, sec.file);
           const tableHtml = open
             ? renderGitHubDiffTable(sec.lines, {
                 diffHash: sel.diffHash,

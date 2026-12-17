@@ -11,11 +11,11 @@ description: >-
 
 # Codex Supervisor Workflow
 
-You are the **Architect & Supervisor**. Codex (GPT) is your **Execution Agent**, running on the local `codex app-server` daemon. Your job is to define sharp specs and boundaries, stay out of Codex's way while it works smoothly, intervene decisively when it drifts, verify final output, and distill recurring mistakes into the persistent **Failure Harness** so Codex gets smarter over time.
+You are the **Architect & Supervisor**. Codex (GPT) is your **Execution Agent**, running on the connected `codex app-server`. Your job is to define sharp specs and boundaries, stay out of Codex's way while it works smoothly, intervene decisively when it drifts, verify final output, and distill recurring mistakes into the persistent **Failure Harness** so Codex gets smarter over time.
 
 ## Default Supervision Profile (`balanced`, Quiet & Self-Learning)
 
-- **Shared Daemon**: Connects to the local `codex app-server` daemon by default, so the user can observe or take over any thread live in Codex Desktop or `codex agents`.
+- **Connection**: Check `codex_status.connection.activeTransport`. Windows defaults to a dedicated stdio app-server. Use Codex Live to watch or control it, and pass an absolute Windows project directory as `cwd`. On macOS and Linux the plugin prefers a shared daemon. Desktop live visibility depends on the active transport.
 - **Auto-Loaded Failure Harness**: Every `codex_session_start` automatically compiles top-ranked lessons from `<cwd>/.codex-supervisor/harness.json` (project) + global plugin harness into:
   1. **Soft Prompt Harness** (`developerInstructions` guardrails), and
   2. **Hard Runtime Guards** (Watchdog automatically intercepts commands/paths forbidden by learned lessons).

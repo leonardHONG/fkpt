@@ -566,9 +566,9 @@ export class HarnessStore {
       const forbidPaths = lesson.guard?.forbidPaths || [];
       if (allowed.length > 0 && forbidPaths.length > 0) {
         const pathMatch = forbidPaths.some((fp) => {
-          const normFp = String(fp).replace(/^\.\//, "").replace(/\/+$/, "").toLowerCase();
+          const normFp = String(fp).replaceAll("\\", "/").replace(/^\.\//, "").replace(/\/+$/, "").toLowerCase();
           return allowed.some((ap) => {
-            const normAp = String(ap).replace(/^\.\//, "").replace(/\/+$/, "").toLowerCase();
+            const normAp = String(ap).replaceAll("\\", "/").replace(/^\.\//, "").replace(/\/+$/, "").toLowerCase();
             return (
               normFp === normAp ||
               normFp.startsWith(normAp + "/") ||

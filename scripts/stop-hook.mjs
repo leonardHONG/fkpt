@@ -136,15 +136,13 @@ function pathMatchesWorkspaces(sessionPath, workspacePaths = []) {
   if (!sessionPath || !Array.isArray(workspacePaths) || workspacePaths.length === 0) {
     return false;
   }
-  const resolved = path.resolve(sessionPath);
+  const contains = (root, child) => {
+    const rel = path.relative(root, child);
+    return rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel);
+  };
   return workspacePaths.some((ws) => {
     if (!ws) return false;
-    const wsResolved = path.resolve(ws);
-    return (
-      resolved === wsResolved ||
-      resolved.startsWith(wsResolved + path.sep) ||
-      wsResolved.startsWith(resolved + path.sep)
-    );
+    return contains(ws, sessionPath) || contains(sessionPath, ws);
   });
 }
 

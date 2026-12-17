@@ -22,7 +22,7 @@ const result = await build({
 });
 
 const jsCode = result.outputFiles[0].text;
-const cssCode = fs.readFileSync(srcCss, "utf8");
+const cssCode = fs.readFileSync(srcCss, "utf8").replace(/\r\n/g, "\n");
 
 // Escape </script> defensively so inline bundle can never prematurely close the tag
 const safeJs = jsCode.replaceAll("</script>", "<\\/script>");

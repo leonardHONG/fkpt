@@ -10,6 +10,7 @@ import {
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
 import { z } from "zod";
+import { toFileUri } from "./paths.mjs";
 
 const ToggleAuxPaneResponseSchema = z
   .object({ isError: z.boolean().optional() })
@@ -75,9 +76,7 @@ export function createHostBridge() {
       },
       async openFile(filePath) {
         if (!filePath) return { ok: false };
-        const uri = filePath.startsWith("file://")
-          ? filePath
-          : `file://${filePath.startsWith("/") ? "" : "/"}${filePath}`;
+        const uri = toFileUri(filePath);
         if (window.sidecar?.ui?.toggleAuxPane) {
           await window.sidecar.ui.toggleAuxPane({ tabType: "fileView", uri });
           return { ok: true };
@@ -98,7 +97,7 @@ export function createHostBridge() {
   }
 
   // Default: Antigravity MCP App mode
-  const app = new App({ name: "Codex Live", version: "0.3.0" }, {});
+  const app = new App({ name: "Codex Live", version: "0.4.0" }, {});
 
   function applyTheme(ctx) {
     if (!ctx) return;
@@ -132,9 +131,7 @@ export function createHostBridge() {
     },
     async openFile(filePath) {
       if (!filePath) return { ok: false };
-      const uri = filePath.startsWith("file://")
-        ? filePath
-        : `file://${filePath.startsWith("/") ? "" : "/"}${filePath}`;
+      const uri = toFileUri(filePath);
       const res = await app.request(
           {
             method: "com.google.antigravity/toggle-aux-pane",

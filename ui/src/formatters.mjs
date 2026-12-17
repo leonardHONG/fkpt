@@ -7,6 +7,8 @@
  *     bold, lists, headings, and clickable local file links)
  */
 
+import { isAbsoluteFile } from "./paths.mjs";
+
 export function esc(val) {
   return String(val ?? "")
     .replaceAll("&", "&amp;")
@@ -15,25 +17,22 @@ export function esc(val) {
     .replaceAll('"', "&quot;");
 }
 
-/**
- * Strip `/bin/zsh -lc "..."` or `/bin/bash -lc '...'` wrapper for cleaner 1-line previews.
- */
+// Match only known, non-encoded shell invocations. Keep backslashes in Windows
+// paths (e.g. \new) intact when formatting or matching verification commands.
+export function unwrapShellCommand(command) {
+  const raw = (Array.isArray(command) ? command.join(" ") : String(command || "")).trim();
+  const posix = raw.match(/^(?:\/(?:usr\/)?bin\/)?(?:zsh|bash|sh)\s+-[a-z]*c\s+([\s\S]+)$/i);
+  const match = posix ||
+    raw.match(/^"?(?:[A-Z]:[\\/][^"<>|;&\r\n]*?[\\/])?(?:powershell|pwsh)(?:\.exe)?"?\s+(?:(?:-NoProfile|-NoLogo|-NonInteractive|-NoP)\s+)*-C(?:ommand)?\s+([\s\S]+)$/i) ||
+    raw.match(/^"?(?:[A-Z]:[\\/][^"<>|;&\r\n]*?[\\/])?cmd(?:\.exe)?"?\s+(?:\/[dsq]\s+)*\/c\s+([\s\S]+)$/i);
+  if (!match) return raw;
+  const inner = match[1].trim();
+  return ((inner[0] === '"' || inner[0] === "'") && inner.endsWith(inner[0]))
+    ? inner.slice(1, -1).trim() : inner;
+}
+
 export function cleanCommandSummary(cmd) {
-  let s = String(cmd || "").trim();
-  const match = s.match(
-    /^(?:\/(?:usr\/)?bin\/)?(?:zsh|bash|sh)\s+-[a-zA-Z]*c\s+([\s\S]+)$/,
-  );
-  if (match) {
-    let inner = match[1].trim();
-    if (
-      (inner.startsWith('"') && inner.endsWith('"')) ||
-      (inner.startsWith("'") && inner.endsWith("'"))
-    ) {
-      inner = inner.slice(1, -1);
-    }
-    s = inner.replace(/\\"/g, '"').replace(/\\n/g, " ");
-  }
-  return s.replace(/\s+/g, " ").trim();
+  return unwrapShellCommand(cmd).replace(/\\"/g, '"').replace(/\s+/g, " ").trim();
 }
 
 /**
@@ -71,7 +70,7 @@ export function* diffLines(lines) {
 export function splitUnifiedDiffByFile(diffText) {
   const sections = [];
   let current;
-  for (const { text, type } of diffLines(String(diffText || "").split("\n"))) {
+  for (const { text, type } of diffLines(String(diffText || "").split(/\r?\n/))) {
     if (!text && !current) continue;
     const newFile = type === "header" && text.startsWith("diff --git ");
     if (!current || newFile || (type === "header" && text.startsWith("--- ") && current.lines.some(l => l.startsWith("@@")))) {
@@ -543,14 +542,10 @@ function renderInlineMarkdown(raw) {
   text = esc(text);
 
   // Links: [label](target)
-  text = text.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, href) => {
+  text = text.replace(/\[([^\]]+)\]\(([^)\r\n]+)\)/g, (_, label, href) => {
     const rawHref = href.replaceAll("&amp;", "&");
-    if (
-      rawHref.startsWith("/") ||
-      rawHref.startsWith("file://")
-    ) {
+    if (isAbsoluteFile(rawHref)) {
       const filePath = rawHref
-        .replace(/^file:\/\//, "")
         .replace(/:\d+(?::\d+)?$/, "")
         .replace(/#L\d+(?:-L?\d+)?$/, "");
       return `<button type="button" class="md-file-link" data-open-file="${esc(filePath)}" title="${esc(rawHref)}">${label}</button>`;

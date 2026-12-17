@@ -770,7 +770,9 @@ export class SupervisorService {
   }
 
   async status({ includeDaemonThreads = false, limit = 10 } = {}) {
-    const daemonProbe = await probeDaemonInfo(this.client.codexBin);
+    const daemonProbe = this.client.transportMode === "daemon" && process.platform !== "win32"
+      ? await probeDaemonInfo(this.client.codexBin)
+      : { status: "not_applicable" };
     let connection = this.client.getConnectionInfo();
     let connectError = null;
 
@@ -1147,14 +1149,14 @@ export class SupervisorService {
       },
       transport: this.client.getConnectionInfo().activeTransport,
       viewCommands: {
-        liveBoard: "codex agents",
+        liveBoard: this.client.getConnectionInfo().activeTransport === "daemon" ? "codex agents" : "codex_open_monitor",
         attachThread: `codex resume ${threadId}`,
       },
       note: attached
-        ? "Attached to existing daemon thread (ask_supervisor instructions omitted because dynamicTools only apply to new threads)."
+        ? "Attached to an existing Codex thread (dynamicTools only apply to new threads)."
         : worktreeInfo
           ? `Session started in isolated git worktree ${worktreeInfo.worktreePath} (branch ${worktreeInfo.branch}).`
-          : "Session started on shared codex app-server with auto-loaded failure harness. Use codex_dispatch to send a task, then codex_watch to supervise.",
+          : "Session started on Codex app-server. Use codex_dispatch to send a task, then codex_watch to supervise.",
     };
   }
 
@@ -2636,8 +2638,8 @@ export class SupervisorService {
         scope === "global" ||
         scope === "all" ||
         !cwd ||
-        path.resolve(monitorScopeDir) === path.resolve(cwd) ||
-        path.resolve(monitor.cwd) === path.resolve(cwd);
+        path.relative(monitorScopeDir, cwd) === "" ||
+        path.relative(monitor.cwd, cwd) === "";
       if (matches) {
         const compiled = this.harness.compileForSession(monitorScopeDir, {
           allowedPaths: monitor.allowedPaths,
@@ -3052,8 +3054,8 @@ export class SupervisorService {
       mode,
       dispatched,
       note: initialPrompt
-        ? "Forked thread onto shared daemon and dispatched your message."
-        : "Forked thread onto shared daemon and attached supervision.",
+        ? "Forked thread and dispatched your message."
+        : "Forked thread and attached supervision.",
     };
   }
 
@@ -3255,8 +3257,9 @@ export class SupervisorService {
     const pushCwd = (dir) => {
       if (!dir || typeof dir !== "string") return;
       const trimmed = dir.trim();
-      if (!trimmed || seenCwds.has(trimmed)) return;
-      seenCwds.add(trimmed);
+      const key = process.platform === "win32" ? path.normalize(trimmed).toLowerCase() : trimmed;
+      if (!trimmed || seenCwds.has(key)) return;
+      seenCwds.add(key);
       recentCwds.push(trimmed);
     };
     pushCwd(selected?.cwd);
@@ -3736,12 +3739,16 @@ export class SupervisorService {
             text: cleanText,
           });
         } else if (item.type === "fileChange" && Array.isArray(item.changes)) {
-          const baseDir = t.cwd ? String(t.cwd).replace(/\/+$/, "") : "";
+          const baseDir = t.cwd || "";
           for (const ch of item.changes) {
             let fileLabel = String(ch?.path || "file").trim();
-            if (baseDir && fileLabel.startsWith(`${baseDir}/`)) {
-              fileLabel = fileLabel.slice(baseDir.length + 1);
+            if (baseDir && path.isAbsolute(fileLabel)) {
+              const rel = path.relative(baseDir, fileLabel);
+              if (rel && rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel)) {
+                fileLabel = rel;
+              }
             }
+            fileLabel = fileLabel.split(path.sep).join("/");
             if (fileLabel) touchedFiles.add(fileLabel);
             if (ch?.diff) {
               const rawDiff = String(ch.diff).replace(/\r\n/g, "\n");

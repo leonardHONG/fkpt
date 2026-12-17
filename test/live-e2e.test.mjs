@@ -4,11 +4,13 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { SupervisorService } from "../server/supervisor-service.mjs";
+import { defaultTransport } from "../server/codex-launcher.mjs";
 
-describe("Live E2E against local shared codex app-server daemon", () => {
-  it("connects to shared daemon, runs an ephemeral session with ask_supervisor dynamic tool, answers it, and completes cleanly", { timeout: 90000 }, async () => {
+const transportMode = process.env.CODEX_SUPERVISOR_TRANSPORT || defaultTransport;
+describe("Live E2E against Codex app-server", () => {
+  it("connects, runs an ephemeral session with ask_supervisor dynamic tool, answers it, and completes cleanly", { timeout: 90000 }, async () => {
     const svc = new SupervisorService({
-      transportMode: "daemon",
+      transportMode,
       defaultMode: "balanced",
       defaultHeartbeatSec: 60,
     });
@@ -17,7 +19,7 @@ describe("Live E2E against local shared codex app-server daemon", () => {
     try {
       const status = await svc.status({ includeDaemonThreads: true, limit: 3 });
       assert.equal(status.connection.connected, true);
-      assert.equal(status.connection.activeTransport, "daemon");
+      assert.equal(status.connection.activeTransport, transportMode);
       assert.ok(Array.isArray(status.daemonThreads));
 
       // Start a clean read-only ephemeral session so no persistent clutter is left behind
@@ -88,7 +90,7 @@ describe("Live E2E against local shared codex app-server daemon", () => {
 
   it("supports native mid-turn interrupt (turn/interrupt) and follow-up dispatch on the same thread", { timeout: 90000 }, async () => {
     const svc = new SupervisorService({
-      transportMode: "daemon",
+      transportMode,
       defaultMode: "balanced",
       defaultHeartbeatSec: 60,
     });
@@ -150,7 +152,7 @@ describe("Live E2E against local shared codex app-server daemon", () => {
     fs.mkdirSync(projectDir, { recursive: true });
 
     const svc = new SupervisorService({
-      transportMode: "daemon",
+      transportMode,
       defaultMode: "balanced",
       globalHarnessPath: globalPath,
     });
@@ -208,7 +210,7 @@ describe("Live E2E against local shared codex app-server daemon", () => {
 
   it("default codex_steer immediately aborts an in-flight long shell command (sleep 25) instead of waiting for it to finish", { timeout: 90000 }, async () => {
     const svc = new SupervisorService({
-      transportMode: "daemon",
+      transportMode,
       defaultMode: "balanced",
       defaultHeartbeatSec: 60,
     });
@@ -229,14 +231,16 @@ describe("Live E2E against local shared codex app-server daemon", () => {
       const t0 = Date.now();
       await svc.dispatch({
         threadId,
-        prompt: "Run the shell command `sleep 25 && echo SLEPT_FULL` right now and report its output.",
+        prompt: process.platform === "win32"
+          ? "Run the PowerShell command `Start-Sleep -Seconds 25; Write-Output SLEPT_FULL` right now and report its output."
+          : "Run the shell command `sleep 25 && echo SLEPT_FULL` right now and report its output.",
         effort: "low",
       });
 
       // Wait briefly until Codex launches the sleep command
       for (let i = 0; i < 20; i += 1) {
         const insp = await svc.inspect({ threadId, section: "commands" });
-        if ((insp.commands || []).some((c) => String(c.command).includes("sleep"))) {
+        if ((insp.commands || []).some((c) => /sleep/i.test(c.command))) {
           break;
         }
         await new Promise((r) => setTimeout(r, 300));

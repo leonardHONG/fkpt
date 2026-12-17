@@ -16,7 +16,7 @@ export const RESOURCE_DEFINITIONS = [
     uri: MONITOR_APP_URI,
     name: "Codex Live Monitor",
     description:
-      "Real-time embedded UI panel for monitoring and controlling Codex threads on the local codex app-server daemon.",
+      "Real-time embedded UI panel for monitoring and controlling Codex threads on the connected Codex app-server.",
     mimeType: MONITOR_APP_MIME,
     _meta: {
       ui: {
@@ -58,13 +58,13 @@ export const TOOL_DEFINITIONS = [
   {
     name: "codex_status",
     description:
-      "Check connection to the local codex app-server daemon, list currently supervised Codex sessions, and optionally list recent threads on the shared daemon.",
+      "Check the active Codex app-server transport and connection, list supervised sessions, and optionally list recent threads.",
     inputSchema: {
       type: "object",
       properties: {
         includeDaemonThreads: {
           type: "boolean",
-          description: "If true, also list recent threads from the shared local Codex daemon.",
+          description: "If true, also list recent threads from the connected app-server.",
           default: false,
         },
         limit: {
@@ -78,7 +78,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: "codex_session_start",
     description:
-      "Start a new supervised Codex thread (or attach to an existing threadId on the shared daemon). Automatically loads learned failure-harness rules (both prompt guardrails and runtime watchdog blockers). Defaults to quiet balanced mode: plan review, dangerous/out-of-scope approval gating, anomaly & stall watchdog, ask_supervisor tool, and 120s quiet heartbeat.",
+      "Start a new supervised Codex thread or resume an existing threadId on the connected app-server. Automatically loads learned failure-harness rules. Defaults to balanced mode with plan review, dangerous/out-of-scope approval gating, anomaly and stall watchdogs, ask_supervisor and a 120s quiet heartbeat.",
     inputSchema: {
       type: "object",
       properties: {
@@ -92,7 +92,7 @@ export const TOOL_DEFINITIONS = [
         },
         name: {
           type: "string",
-          description: "Human-readable session name (visible in Codex Desktop and `codex agents`).",
+          description: "Human-readable session name shown in Codex Live.",
         },
         model: {
           type: "string",
@@ -1156,7 +1156,7 @@ export function startMcpServer() {
   const server = new McpStdioServer({
     serverInfo: {
       name: "codex-supervisor",
-      version: "0.3.0",
+      version: "0.4.0",
     },
     tools: TOOL_DEFINITIONS,
     resources: RESOURCE_DEFINITIONS,

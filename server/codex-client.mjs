@@ -5,30 +5,15 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { UnixWebSocket } from "./unix-ws.mjs";
+import { codexLaunch, defaultTransport } from "./codex-launcher.mjs";
+export { buildCodexEnv } from "./codex-launcher.mjs";
 
 const execFileAsync = promisify(execFile);
 
-export function buildCodexEnv(baseEnv = process.env) {
-  const home = os.homedir();
-  const extraPaths = [
-    path.join(home, ".local", "bin"),
-    "/opt/homebrew/bin",
-    "/usr/local/bin",
-  ];
-  const currentPath = baseEnv.PATH || "";
-  const existing = currentPath.split(path.delimiter).filter(Boolean);
-  const merged = [...new Set([...extraPaths, ...existing])].join(path.delimiter);
-  return { ...baseEnv, PATH: merged };
-}
-
 export async function probeDaemonInfo(codexBin = "codex") {
-  const env = buildCodexEnv();
   try {
-    const { stdout } = await execFileAsync(
-      codexBin,
-      ["app-server", "daemon", "version"],
-      { env, timeout: 5000 },
-    );
+    const { file, args, options } = codexLaunch(codexBin, ["app-server", "daemon", "version"]);
+    const { stdout } = await execFileAsync(file, args, { ...options, timeout: 5000 });
     const parsed = JSON.parse(stdout.trim());
     return parsed;
   } catch (err) {
@@ -40,9 +25,9 @@ export async function probeDaemonInfo(codexBin = "codex") {
 }
 
 export async function startLocalDaemon(codexBin = "codex") {
-  const env = buildCodexEnv();
-  await execFileAsync(codexBin, ["app-server", "daemon", "start"], {
-    env,
+  const { file, args, options } = codexLaunch(codexBin, ["app-server", "daemon", "start"]);
+  await execFileAsync(file, args, {
+    ...options,
     timeout: 15000,
   });
   return probeDaemonInfo(codexBin);
@@ -51,8 +36,8 @@ export async function startLocalDaemon(codexBin = "codex") {
 /**
  * Bidirectional JSON-RPC 2.0 client for `codex app-server`.
  * Supports:
- *   - "daemon": shared local codex app-server daemon over Unix Domain Socket WebSocket (default)
- *   - "stdio":  isolated `codex app-server --listen stdio://` child process
+ *   - "daemon": shared local daemon over Unix Domain Socket WebSocket (Unix default)
+ *   - "stdio":  isolated `codex app-server --listen stdio://` child (Windows default)
  *   - "ws":     remote WebSocket `ws://...` or `wss://...`
  */
 export class CodexAppServerClient extends EventEmitter {
@@ -62,7 +47,7 @@ export class CodexAppServerClient extends EventEmitter {
     this.transportMode =
       options.transportMode ||
       process.env.CODEX_SUPERVISOR_TRANSPORT ||
-      "daemon";
+      defaultTransport;
     this.socketPathOverride =
       options.socketPath || process.env.CODEX_APP_SERVER_SOCK || null;
     this.wsUrl = options.wsUrl || process.env.CODEX_APP_SERVER_WS_URL || null;
@@ -70,7 +55,7 @@ export class CodexAppServerClient extends EventEmitter {
     this.clientInfo = options.clientInfo || {
       name: "codex-supervisor",
       title: "Antigravity Codex Supervisor",
-      version: "0.1.0",
+      version: "0.4.0",
     };
 
     this.nextId = 1;
@@ -104,6 +89,7 @@ export class CodexAppServerClient extends EventEmitter {
         return meta;
       })
       .catch((err) => {
+        this._cleanupTransport(false);
         this.connectingPromise = null;
         throw err;
       });
@@ -123,7 +109,7 @@ export class CodexAppServerClient extends EventEmitter {
       await this._connectRemoteWs(this.wsUrl);
     } else if (mode === "stdio") {
       await this._connectStdio();
-    } else {
+    } else if (mode === "daemon") {
       // Default: connect to shared local daemon
       try {
         await this._connectDaemon();
@@ -133,6 +119,8 @@ export class CodexAppServerClient extends EventEmitter {
         mode = "stdio";
         await this._connectStdio();
       }
+    } else {
+      throw new Error(`Unknown CODEX_SUPERVISOR_TRANSPORT: ${mode} (expected daemon, stdio or ws)`);
     }
 
     const initResult = await this._sendRawRequest(
@@ -165,6 +153,9 @@ export class CodexAppServerClient extends EventEmitter {
     let socketPath = this.socketPathOverride;
     let daemonInfo = null;
 
+    if (process.platform === "win32" && !socketPath?.startsWith("\\\\.\\pipe\\")) {
+      throw new Error("Node on Windows requires a named pipe for local IPC. Using Codex stdio instead of a Unix socket.");
+    }
     if (!socketPath) {
       daemonInfo = await probeDaemonInfo(this.codexBin);
       if (daemonInfo.status !== "running" || !daemonInfo.socketPath) {
@@ -184,7 +175,7 @@ export class CodexAppServerClient extends EventEmitter {
         );
     }
 
-    if (!fs.existsSync(socketPath)) {
+    if (process.platform !== "win32" && !fs.existsSync(socketPath)) {
       throw new Error(
         `Codex app-server daemon socket not found at ${socketPath} (daemon status: ${daemonInfo?.status || "unknown"})`,
       );
@@ -205,9 +196,9 @@ export class CodexAppServerClient extends EventEmitter {
   }
 
   async _connectStdio() {
-    const env = buildCodexEnv();
-    const child = spawn(this.codexBin, ["app-server", "--listen", "stdio://"], {
-      env,
+    const { file, args, options } = codexLaunch(this.codexBin, ["app-server", "--listen", "stdio://"]);
+    const child = spawn(file, args, {
+      ...options,
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.child = child;
@@ -218,6 +209,7 @@ export class CodexAppServerClient extends EventEmitter {
 
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
+      if (this.child !== child) return;
       this.stdioBuffer += chunk;
       let idx;
       while ((idx = this.stdioBuffer.indexOf("\n")) !== -1) {
@@ -232,12 +224,18 @@ export class CodexAppServerClient extends EventEmitter {
       this.emit("stderr", chunk);
     });
 
-    child.on("error", (err) => {
+    const onError = (err) => {
+      if (this.child !== child) return;
       this.emit("transportError", err);
       this._handleDisconnect(`stdio_error:${err.message}`);
-    });
+    };
+    child.on("error", onError);
+    child.stdin.on("error", onError);
+    child.stdout.on("error", onError);
+    child.stderr.on("error", onError);
 
     child.on("exit", (code, signal) => {
+      if (this.child !== child) return;
       this._handleDisconnect(`stdio_exit:${code ?? signal}`);
     });
   }
@@ -313,8 +311,14 @@ export class CodexAppServerClient extends EventEmitter {
     }
     if (this.child) {
       try {
-        this.child.removeAllListeners();
-        this.child.kill("SIGTERM");
+        const child = this.child;
+        // EOF also reaches codex.exe behind npm's Node wrapper on Windows.
+        child.stdin.end();
+        if (child.exitCode === null && child.signalCode === null && child.pid) {
+          const timer = setTimeout(() => child.kill(), 1500);
+          timer.unref();
+          child.once("exit", () => clearTimeout(timer));
+        }
       } catch {
         // Ignore cleanup errors
       }

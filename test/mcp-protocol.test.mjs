@@ -1,14 +1,21 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const ENTRY = path.resolve(__dirname, "../server/index.mjs");
+const root = path.resolve(__dirname, "..");
+const manifest = JSON.parse(fs.readFileSync(path.join(root, "mcp_config.json"), "utf8"));
 
 function startMcpChild() {
-  const child = spawn(process.execPath, [ENTRY], {
+  const config = manifest.mcpServers.cli;
+  assert.equal(config.command, "node");
+  const child = spawn(config.command, config.args.map(arg => arg.replaceAll("${PLUGIN_ROOT}", root)), {
+    env: { ...process.env, ...config.env, PLUGIN_ROOT: root, CODEX_SUPERVISOR_DISABLE_UI_BRIDGE: "1" },
+    windowsHide: true,
+    cwd: __dirname,
     stdio: ["pipe", "pipe", "pipe"],
   });
 
@@ -62,7 +69,7 @@ function startMcpChild() {
 }
 
 describe("MCP stdio server protocol", () => {
-  it("completes MCP handshake with resources capability, lists all 15 tools + MCP App metadata, and serves ui://codex-supervisor/monitor.html", async () => {
+  it("launches from the plugin manifest, lists all 19 tools and serves ui://codex-supervisor/monitor.html", async () => {
     const mcp = startMcpChild();
     try {
       const init = await mcp.rpc("initialize", {
@@ -82,6 +89,9 @@ describe("MCP stdio server protocol", () => {
       const list = await mcp.rpc("tools/list");
       const toolsByName = new Map(list.result.tools.map((t) => [t.name, t]));
       assert.equal(toolsByName.size, 19);
+      for (const name of toolsByName.keys()) {
+        assert.ok(`mcp_codex-supervisor_cli_${name}`.length <= 64, `Antigravity tool name too long: ${name}`);
+      }
       for (const expected of [
         "codex_status",
         "codex_session_start",

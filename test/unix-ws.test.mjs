@@ -15,7 +15,8 @@ import {
 let sockSeq = 0;
 
 function createTestWsUnixServer(onConnection) {
-  const sockPath = `/tmp/cws-${process.pid}-${++sockSeq}.sock`;
+  const id = `cws-${process.pid}-${++sockSeq}`;
+  const sockPath = process.platform === "win32" ? `\\\\.\\pipe\\${id}` : `/tmp/${id}.sock`;
   if (fs.existsSync(sockPath)) fs.unlinkSync(sockPath);
 
   const server = net.createServer((socket) => {

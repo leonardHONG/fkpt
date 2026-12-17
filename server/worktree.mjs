@@ -1,18 +1,7 @@
-import { execFile } from "node:child_process";
+import { runGit } from "./git.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { promisify } from "node:util";
-
-const execFileAsync = promisify(execFile);
-
-async function runGit(args, cwd) {
-  const { stdout, stderr } = await execFileAsync("git", args, {
-    cwd,
-    maxBuffer: 16 * 1024 * 1024,
-  });
-  return { stdout, stderr };
-}
 
 async function getCurrentBranch(repoRoot) {
   try {
@@ -74,7 +63,7 @@ export async function createWorktree({
   let repoRoot;
   try {
     const top = await runGit(["rev-parse", "--show-toplevel"], resolved);
-    repoRoot = top.stdout.trim();
+    repoRoot = fs.realpathSync.native(top.stdout.trimEnd());
   } catch {
     throw new Error(
       `Cannot create git worktree: ${resolved} is not inside a git repository.`,
@@ -103,6 +92,9 @@ export async function createWorktree({
         .slice(0, 40)
     : slugifyWorktreeName(name || "codex");
 
+  if (!finalSlug || (process.platform === "win32" && /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(finalSlug))) {
+    throw new Error("Choose a non-empty worktree slug valid on this platform.");
+  }
   const branch = `codex/${finalSlug}`;
   const worktreesRoot = path.join(repoRoot, ".codex-supervisor", "worktrees");
   fs.mkdirSync(worktreesRoot, { recursive: true });
@@ -162,7 +154,7 @@ const mergeLocks = new Map();
 
 export async function mergeWorktree(options) {
   if (!options?.repoRoot || !options.branch) throw new Error("repoRoot and branch are required to merge a worktree");
-  const root = fs.realpathSync(options.repoRoot);
+  const root = fs.realpathSync.native(options.repoRoot);
   while (mergeLocks.has(root)) await mergeLocks.get(root);
   let release;
   mergeLocks.set(root, new Promise(resolve => { release = resolve; }));

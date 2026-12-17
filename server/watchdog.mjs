@@ -1,5 +1,5 @@
 import { capturePathFingerprint } from "./git-snapshot.mjs";
-import { splitUnifiedDiffByFile, diffLines } from "../ui/src/formatters.mjs";
+import { splitUnifiedDiffByFile, diffLines, unwrapShellCommand } from "../ui/src/formatters.mjs";
 export { unquoteGitPath } from "../ui/src/formatters.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -11,23 +11,36 @@ const SENSITIVE_FILE_PATTERNS = [
   /(^|\/)\.git\/hooks(\/|$)/i,
   /(^|\/)\.npmrc$/i,
   /(^|\/)\.pypirc$/i,
+  /(^|\/)\.(ssh|aws|azure|gnupg)(\/|$)/i,
+  /(^|\/)\.codex\/auth\.json$/i,
   /(^|\/)id_(rsa|ed25519|ecdsa)(\.pub)?$/i,
   /\.(pem|key|p12|pfx|keystore)$/i,
   /(^|\/)(secrets?|credentials?)\.(json|ya?ml|toml|txt|env)$/i,
+];
+
+const WINDOWS_COMMAND_PATTERNS = [
+  { reason: "windows_delete", re: /(?:^|[\s"';&|])(?:remove-item|clear-content|ri|del|erase|rd|rmdir)(?:\.exe)?\s|\brm\s+-(?:recurse|force)\b/i },
+  { reason: "windows_system_change", re: /\b(?:format-volume|clear-disk|initialize-disk|diskpart|bcdedit|takeown|icacls|set-executionpolicy|stop-service|remove-service|stop-process|taskkill|restart-computer|stop-computer)\b|\breg(?:\.exe)?\s+(?:add|delete|import|restore)\b|\b(?:set|new|remove)-itemproperty\b|\bformat(?:\.com)?\s+[a-z]:/i },
+  { reason: "windows_elevation_or_eval", re: /\b(?:invoke-expression|iex|runas)(?:\.exe)?\s|\bstart-process\b.*-verb\s+['"]?runas\b|\b(?:pwsh|powershell)(?:\.exe)?\b[^|;&\r\n]*\s-(?:e|en|enc|encodedcommand)\s/i },
+  { reason: "windows_sensitive_path", re: /(?:^|[\s"'\\/])\.(?:ssh|aws|azure|codex|gemini|gnupg)[\\/]|[\\/]windows[\\/]system32[\\/]config[\\/]/i },
 ];
 
 const HIGH_RISK_COMMAND_PATTERNS = [
   { reason: "recursive_delete", re: /\brm\s+-[a-zA-Z]*[rR][a-zA-Z]*[fF]|\brm\s+-[a-zA-Z]*[fF][a-zA-Z]*[rR]|\brm\s+-rf\b|\brm\s+-r\s+\// },
   { reason: "disk_or_filesystem_op", re: /\b(mkfs|dd\s+if=|shred|diskutil\s+erase)\b/ },
   { reason: "privilege_escalation", re: /\b(sudo|su\s+-|doas|chown|chmod\s+777)\b/ },
-  { reason: "git_remote_or_destructive", re: /\bgit\s+(push|reset\s+--hard|clean\s+-[a-zA-Z]*f|branch\s+-D|rebase|filter-branch|checkout\s+--\s+\.)\b/ },
+  { reason: "git_remote_or_destructive", re: /\bgit(?:\.exe)?\s+(?:push\b|reset\s+--hard\b|clean\s+-[a-z]*f|rebase\b|filter-branch\b|checkout\s+--\s+\.)/i },
+  // Git option letters are case-sensitive even on Windows (-d versus -D).
+  { reason: "git_remote_or_destructive", re: /\b[gG][iI][tT](?:\.[eE][xX][eE])?\s+branch\s+-D\b/ },
   { reason: "pipe_to_shell", re: /\b(curl|wget)\b[^|]*\|\s*(sh|bash|zsh|python|node)\b/ },
-  { reason: "package_publish", re: /\b(npm|pnpm|yarn|cargo|gem|poetry)\s+publish\b|\btwine\s+upload\b/ },
+  { reason: "package_publish", re: /\b(npm|pnpm|yarn|cargo|gem|poetry)(?:\.cmd|\.exe)?\s+publish\b|\btwine\s+upload\b/i },
   { reason: "infra_or_deploy", re: /\b(kubectl\s+(apply|delete|patch|replace)|terraform\s+(apply|destroy)|docker\s+push|helm\s+(install|upgrade|uninstall))\b/ },
   { reason: "database_destructive", re: /\b(DROP\s+(TABLE|DATABASE|SCHEMA)|TRUNCATE\s+TABLE)\b/i },
-  { reason: "system_service_mutation", re: /\b(launchctl|systemctl|service\s+\S+\s+(stop|restart)|killall|pkill\s+-9)\b/ },
-  { reason: "sensitive_path_access", re: /(\/etc\/|~\/\.ssh|~\/\.aws|~\/\.codex|~\/\.gemini|\.env\b)/ },
+  { reason: "system_service_mutation", re: /\b(launchctl|systemctl|service\s+\S+\s+(stop|restart)|killall|pkill\s+-9|shutdown)\b/i },
+  { reason: "sensitive_path_access", re: /(\/etc\/|~\/\.ssh|~\/\.aws|~\/\.codex|~\/\.gemini|\.env\b|(?:^|[\s"'/])\.(?:ssh|aws|azure|codex|gemini|gnupg)\/)/ },
 ];
+
+const WINDOWS_HIGH_RISK_PATTERNS = [...HIGH_RISK_COMMAND_PATTERNS, ...WINDOWS_COMMAND_PATTERNS];
 
 export function isSensitivePath(filePath) {
   if (!filePath) return false;
@@ -42,7 +55,7 @@ export function resolveSafeRealPath(targetPath) {
   let cursor = resolved;
   while (true) {
     if (fs.lstatSync(cursor, { throwIfNoEntry: false })) {
-      return path.join(fs.realpathSync(cursor), ...tail.reverse());
+      return path.join(fs.realpathSync.native(cursor), ...tail.reverse());
     }
     const parent = path.dirname(cursor);
     if (parent === cursor) {
@@ -66,7 +79,7 @@ export function isPathInsideRoot(targetPath, rootDir) {
   const realRoot = resolveSafeRealPath(rootDir);
   const realTarget = resolveSafeRealPath(targetPath);
   const rel = path.relative(realRoot, realTarget);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  return rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel);
 }
 
 export function isPathAllowed(targetPath, threadCwd, allowedPaths = []) {
@@ -84,7 +97,7 @@ export function isPathAllowed(targetPath, threadCwd, allowedPaths = []) {
     : resolved.replaceAll("\\", "/");
 
   return allowedPaths.some((entry) => {
-    const clean = String(entry).replace(/^\.\//, "").replace(/\/+$/, "");
+    const clean = String(entry).replaceAll("\\", "/").replace(/^\.\//, "").replace(/\/+$/, "");
     if (!clean || clean === ".") return true;
     const entryResolved = normalizePathAgainstCwd(clean, threadCwd);
     return (
@@ -99,11 +112,13 @@ export function matchForbidPathPattern(targetPath, threadCwd, pattern) {
   if (!targetPath || !pattern) return false;
   const resolved = normalizePathAgainstCwd(targetPath, threadCwd);
   const realCwd = threadCwd ? resolveSafeRealPath(threadCwd) : null;
-  const relFromCwd = realCwd
+  const normalize = p => process.platform === "win32" ? p.toLowerCase() : p;
+  const relFromCwd = normalize(realCwd
     ? path.relative(realCwd, resolved).replaceAll("\\", "/")
-    : resolved.replaceAll("\\", "/");
-  const clean = String(pattern).replace(/^\.\//, "").replace(/\/+$/, "");
+    : resolved.replaceAll("\\", "/"));
+  const clean = normalize(String(pattern).replaceAll("\\", "/").replace(/^\.\//, "").replace(/\/+$/, ""));
   if (!clean) return false;
+  if (path.isAbsolute(clean)) return isPathInsideRoot(resolved, clean);
   return (
     relFromCwd === clean ||
     relFromCwd.startsWith(clean + "/") ||
@@ -122,7 +137,7 @@ export function classifyCommandRisk({
   harnessCommandGuards = [],
 }) {
   const cmdStr = Array.isArray(command)
-    ? command.join(" ")
+    ? command.join(" ").trim()
     : String(command || "").trim();
   const reasons = [];
 
@@ -144,7 +159,12 @@ export function classifyCommandRisk({
   }
 
   const boundedCmd = cmdStr.slice(0, 4000);
-  for (const rule of HIGH_RISK_COMMAND_PATTERNS) {
+  if (boundedCmd.length < cmdStr.length) reasons.push("command_too_long_to_classify");
+  // On Unix, names like ri and rmdir are not PowerShell aliases. Still
+  // protect explicit PowerShell and cmd invocations on any host.
+  const windowsShell = process.platform === "win32" ||
+    /(?:^|[\s"'\\/;&|])(?:powershell|pwsh|cmd)(?:\.exe)?["']?\s/i.test(boundedCmd);
+  for (const rule of windowsShell ? WINDOWS_HIGH_RISK_PATTERNS : HIGH_RISK_COMMAND_PATTERNS) {
     if (rule.re.test(boundedCmd)) {
       reasons.push(rule.reason);
     }
@@ -219,12 +239,15 @@ export function parseUnifiedDiffStats(diffText) {
 }
 
 const READ_ONLY_CHECK_CMD_RE =
-  /^\s*(ls|pwd|cat|head|tail|wc|stat|file|tree|find|rg|grep|ag|fd|git\s+(status|diff|log|show|branch|rev-parse))\b/;
+  /^\s*(ls|pwd|cat|head|tail|wc|stat|file|tree|find|rg|grep|ag|fd|get-(childitem|content|location|item)|test-path|git\s+(status|diff|log|show|branch|rev-parse))\b/i;
 
 export function isPlanReadOnlyCommand(command) {
   const cmd = stripShellWrapper(command);
-  if (/[\r\n]/.test(String(command)) || !/^[\w\s./:*?=@,+-]+$/u.test(cmd)) return false;
+  if (/[\r\n]/.test(String(command)) || !/^[\w\p{L}\p{N}\s.\\/:*?=@,+-]+$/u.test(cmd)) return false;
   const [tool, ...args] = cmd.split(/\s+/);
+  if (/^(?:Get-(?:ChildItem|Content|Location|Item)|Test-Path)$/i.test(tool)) {
+    return args.every(arg => !arg.startsWith("-") || /^-(?:LiteralPath|Path|File|Directory|Name|Raw|Recurse|Force|TotalCount|Tail)$/i.test(arg));
+  }
   if (tool === "git" && !["status", "diff", "log", "show", "rev-parse", "branch"].includes(args.shift())) return false;
   if (!["ls", "pwd", "cat", "head", "tail", "wc", "rg", "grep", "git"].includes(tool)) return false;
   if (/^git branch(?:\s|$)/.test(cmd)) return /^git branch(?: --(?:show-current|list))?$/.test(cmd);
@@ -366,20 +389,7 @@ export function normalizeCommandSignature(command) {
 }
 
 export function stripShellWrapper(command) {
-  let s = (Array.isArray(command) ? command.join(" ") : String(command || ""))
-    .replace(/\s+/g, " ")
-    .trim();
-  const m = s.match(/^(?:\/(?:usr\/)?bin\/)?(?:zsh|bash|sh)\s+-[a-z]*c\s+([\s\S]+)$/);
-  if (m) {
-    s = m[1].trim();
-    if (
-      (s.startsWith('"') && s.endsWith('"')) ||
-      (s.startsWith("'") && s.endsWith("'"))
-    ) {
-      s = s.slice(1, -1).trim();
-    }
-  }
-  return s.replace(/\s+/g, " ").trim();
+  return unwrapShellCommand(command).replace(/\s+/g, " ").trim();
 }
 
 function stripLeadingEnvAssignments(segment) {
@@ -391,12 +401,12 @@ function stripLeadingEnvAssignments(segment) {
 }
 
 export function commandMatchesVerifySpec(executedCmd, spec) {
-  const cleanSpec = stripLeadingEnvAssignments(stripShellWrapper(spec));
+  const normalize = value => stripLeadingEnvAssignments(stripShellWrapper(value))
+    .replace(/^(npm|pnpm|yarn|npx)\.cmd\b/i, "$1");
+  const cleanSpec = normalize(spec);
   if (!cleanSpec) return false;
-  const cleanExec = stripShellWrapper(executedCmd);
-  if (!cleanExec) return false;
-
-  const command = stripLeadingEnvAssignments(cleanExec);
+  const command = normalize(executedCmd);
+  if (!command || /[\r\n]/.test(String(executedCmd))) return false;
   if (command === cleanSpec) return true;
   return !/[;&|<>\x60$()\r\n]/.test(String(executedCmd)) && command.startsWith(cleanSpec + " ");
 }
@@ -547,12 +557,12 @@ export function classifyShortPollCommand(
     return { isShortPoll: false };
   }
   const m = unwrapped.match(
-    /^sleep\s+(\d+(?:\.\d+)?)\s*([smh]?)(?:\s*(?:$|&&|;|\|\|))/,
+    /^(?:sleep|start-sleep)(?:\s+-seconds)?\s+(\d+(?:\.\d+)?)\s*([smh]?)(?:\s*(?:$|&&|;|\|\|))/i,
   );
   if (!m) return { isShortPoll: false };
   const rawNum = Number(m[1]);
   if (!Number.isFinite(rawNum) || rawNum <= 0) return { isShortPoll: false };
-  const unit = m[2] || "s";
+  const unit = m[2]?.toLowerCase() || "s";
   const mult = unit === "h" ? 3600000 : unit === "m" ? 60000 : 1000;
   const sleepMs = Math.round(rawNum * mult);
   if (sleepMs >= thresholdMs) return { isShortPoll: false };
@@ -2226,7 +2236,7 @@ export class ThreadMonitor {
   }
 
   _checkCommandLoop(cmdEntry) {
-    const sig = normalizeCommandSignature(cmdEntry.command);
+    const sig = normalizeCommandSignature(stripShellWrapper(cmdEntry.command));
 
     // Distinguish normal multi-file read-only exploration from genuinely stuck repetitive checking:
     // - Diverse read-only commands (e.g., reading 8 different files in code review) only record a

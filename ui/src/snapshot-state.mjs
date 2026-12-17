@@ -4,6 +4,8 @@
  * strictly to the currently displayed threadId + turnId.
  */
 
+import { portablePath } from "./paths.mjs";
+
 export function createMonitorUiState() {
   return {
     snapshot: null,
@@ -53,7 +55,7 @@ export function acknowledgeDiffComments(state, threadId, sent) {
  */
 export function normalizeProjectGroupKey(cwd) {
   if (!cwd) return "__other__";
-  let norm = String(cwd).replaceAll("\\", "/").replace(/\/+$/, "");
+  let norm = portablePath(cwd).replace(/\/+$/, "");
   const wtIdx = norm.indexOf("/.codex-supervisor/worktrees/");
   if (wtIdx > 0) {
     norm = norm.slice(0, wtIdx);
@@ -110,7 +112,8 @@ export function clusterThreadsByProject(
   const groupsMap = new Map();
   for (const t of filtered) {
     const key = normalizeProjectGroupKey(t.repoRoot || t.cwd);
-    let grp = groupsMap.get(key);
+    const lookup = /^(?:[a-z]:|\/\/)/i.test(key) ? key.toLowerCase() : key;
+    let grp = groupsMap.get(lookup);
     if (!grp) {
       grp = {
         key,
@@ -121,7 +124,7 @@ export function clusterThreadsByProject(
         latestUpdatedAt: 0,
         threads: [],
       };
-      groupsMap.set(key, grp);
+      groupsMap.set(lookup, grp);
     }
     if (isRunning(t.status)) grp.runningCount += 1;
     grp.pendingCount += t.pendingCount || 0;
@@ -130,7 +133,7 @@ export function clusterThreadsByProject(
     grp.threads.push(t);
   }
 
-  const allKeys = [...groupsMap.keys()];
+  const allKeys = [...groupsMap.values()].map(group => group.key);
   const groups = [...groupsMap.values()].map((grp) => {
     // Reorder within group so fork children appear neatly beneath their parent if present
     const idSet = new Set(grp.threads.map((t) => t.id));

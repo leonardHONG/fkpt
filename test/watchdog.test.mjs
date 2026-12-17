@@ -731,8 +731,8 @@ describe("SupervisorService end-to-end state machine", () => {
     assert.equal(snap.selected.threadId, "thr_new");
     assert.equal(snap.selected.source, "supervised");
     assert.equal(snap.selected.writerLocked, false);
-    assert.equal(snap.workspaceDefaults.defaultCwd, "/repo-new");
-    assert.ok(snap.workspaceDefaults.recentCwds.includes("/repo-new"));
+    assert.equal(snap.workspaceDefaults.defaultCwd, path.resolve("/repo-new"));
+    assert.ok(snap.workspaceDefaults.recentCwds.includes(path.resolve("/repo-new")));
   });
 
   it("detects Codex Desktop writer locks cleanly and forks onto the shared daemon with full context + message dispatch", async () => {
@@ -1184,6 +1184,7 @@ describe("SupervisorService end-to-end state machine", () => {
   it("Phase Gate (submit_plan), Typed Delivery Contract (structuredDelivery), and Clean Handoff (codex_handoff) work end-to-end", async () => {
     const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "codex-handoff-"));
     execFileSync("git", ["init", "-q"], { cwd: tmpRepo });
+    execFileSync("git", ["config", "core.autocrlf", "false"], { cwd: tmpRepo });
     execFileSync("git", ["config", "user.name", "Test Bot"], { cwd: tmpRepo });
     execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: tmpRepo });
     fs.writeFileSync(path.join(tmpRepo, ".gitignore"), ".env\n.codex-supervisor/\n", "utf8");
@@ -1711,7 +1712,7 @@ describe("P0 & P1 architecture regression suite", () => {
     fs.mkdirSync(outsideDir);
     fs.writeFileSync(path.join(outsideDir, "secret.txt"), "top-secret", "utf8");
     const linkDir = path.join(repoDir, "escape");
-    fs.symlinkSync(outsideDir, linkDir);
+    fs.symlinkSync(outsideDir, linkDir, process.platform === "win32" ? "junction" : "dir");
     try {
       assert.equal(isPathAllowed(path.join(linkDir, "secret.txt"), repoDir), false);
       assert.equal(isPathAllowed(path.join(linkDir, "new-file.txt"), repoDir), false);
@@ -1962,7 +1963,7 @@ it("uses only the reverted turns and counts header-like hunk body lines", () => 
     mon.recordTouchedFiles([turn], turn);
   }
   mon.diffStats.files = ["foreign"];
-  assert.deepEqual(mon.getTouchedFilesForTurn("target"), ["/repo/target", "/repo/later"]);
+  assert.deepEqual(mon.getTouchedFilesForTurn("target"), [path.resolve("/repo/target"), path.resolve("/repo/later")]);
   assert.deepEqual(mon.getTouchedFilesForTurn("unknown"), []);
   const stats = parseUnifiedDiffStats("--- a/file\n+++ b/file\n@@ -1 +1 @@\n--- old\n+++ notes.txt");
   assert.deepEqual(stats, { files: ["file"], addedLines: 1, removedLines: 1, totalChangedLines: 2 });
